@@ -31,6 +31,10 @@ pub trait SmithTx: Send {
         specialties: &[Specialty],
     ) -> Result<(), DomainError>;
 
+    /// Atomically enqueues an outbound domain event in `outbox_events` inside
+    /// the current database transaction.
+    async fn enqueue_event(&mut self, event: OutboundSmithEvent) -> Result<(), DomainError>;
+
     async fn commit(self: Box<Self>) -> Result<(), DomainError>;
 }
 
@@ -38,12 +42,6 @@ pub trait SmithTx: Send {
 #[async_trait]
 pub trait UnitOfWork: Send + Sync {
     async fn begin_tx(&self) -> Result<Box<dyn SmithTx>, DomainError>;
-}
-
-/// Outbound event publisher port for `FORGE_SMITHS`.
-#[async_trait]
-pub trait EventPublisher: Send + Sync {
-    async fn publish(&self, event: OutboundSmithEvent) -> Result<(), DomainError>;
 }
 
 /// Outbound stateless token verifier port (implemented via cached Ed25519 JWKS).

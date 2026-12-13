@@ -13,7 +13,10 @@ pub struct Config {
     pub jwks_min_refresh_interval: Duration,
     pub identity_stream_name: String,
     pub smiths_stream_name: String,
+    pub dlq_stream_name: String,
     pub consumer_name: String,
+    pub nats_max_deliver: i64,
+    pub nats_nak_delay: Duration,
     pub log_dir: Option<String>,
 }
 
@@ -56,8 +59,22 @@ impl Config {
         let smiths_stream_name =
             env::var("SMITHS_STREAM_NAME").unwrap_or_else(|_| "FORGE_SMITHS".to_string());
 
+        let dlq_stream_name =
+            env::var("DLQ_STREAM_NAME").unwrap_or_else(|_| "FORGE_DLQ".to_string());
+
         let consumer_name =
             env::var("NATS_CONSUMER_NAME").unwrap_or_else(|_| "smiths-identity-sync".to_string());
+
+        let nats_max_deliver = env::var("NATS_MAX_DELIVER")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(5);
+
+        let nats_nak_delay_ms = env::var("NATS_NAK_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2000);
 
         let log_dir = env::var("LOG_DIR").ok().filter(|v| !v.trim().is_empty());
 
@@ -72,7 +89,10 @@ impl Config {
             jwks_min_refresh_interval: Duration::from_secs(jwks_min_refresh_secs),
             identity_stream_name,
             smiths_stream_name,
+            dlq_stream_name,
             consumer_name,
+            nats_max_deliver,
+            nats_nak_delay: Duration::from_millis(nats_nak_delay_ms),
             log_dir,
         }
     }

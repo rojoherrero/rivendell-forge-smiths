@@ -50,7 +50,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::app::test_fakes::{InMemoryEventPublisher, InMemoryUnitOfWork};
+    use crate::app::test_fakes::InMemoryUnitOfWork;
     use crate::domain::errors::DomainError;
     use crate::domain::model::{Availability, Claims, Rank, Role, Smith};
 
@@ -96,10 +96,7 @@ mod tests {
         });
 
         let state = AppState {
-            smith_service: Arc::new(SmithService::new(
-                uow,
-                Arc::new(InMemoryEventPublisher::default()),
-            )),
+            smith_service: Arc::new(SmithService::new(uow)),
             token_verifier: Arc::new(StaticVerifier(Claims {
                 identity_id: smith_id,
                 email: "celebrimbor@rivendell.elf".to_string(),

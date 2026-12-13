@@ -1,11 +1,9 @@
 use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use async_nats::jetstream::{self, stream};
 use async_trait::async_trait;
+use uuid::Uuid;
 
-use crate::adapter::nats::codec::encode_smith_event;
 use crate::domain::errors::DomainError;
-use crate::domain::events::OutboundSmithEvent;
-use crate::domain::ports::EventPublisher;
 
 pub async fn ensure_smiths_stream(
     jetstream: &jetstream::Context,
@@ -21,6 +19,19 @@ pub async fn ensure_smiths_stream(
     Ok(())
 }
 
+/// Low-level publisher used by the Transactional Outbox relay to emit
+/// pre-encoded Protobuf payloads to NATS JetStream with `Nats-Msg-Id` dedup.
+#[async_trait]
+pub trait RawEventPublisher: Send + Sync {
+    async fn publish_raw(
+        &self,
+        subject: &str,
+        event_id: Uuid,
+        correlation_id: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), DomainError>;
+}
+
 pub struct NatsEventPublisher {
     jetstream: jetstream::Context,
 }
@@ -32,17 +43,19 @@ impl NatsEventPublisher {
 }
 
 #[async_trait]
-impl EventPublisher for NatsEventPublisher {
-    async fn publish(&self, event: OutboundSmithEvent) -> Result<(), DomainError> {
-        let subject = event.subject();
-        let ctx = event.ctx();
-        let payload = encode_smith_event(&event);
-
+impl RawEventPublisher for NatsEventPublisher {
+    async fn publish_raw(
+        &self,
+        subject: &str,
+        event_id: Uuid,
+        correlation_id: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), DomainError> {
         let mut headers = HeaderMap::new();
-        headers.insert(NATS_MESSAGE_ID, ctx.event_id.to_string().as_str());
+        headers.insert(NATS_MESSAGE_ID, event_id.to_string().as_str());
         headers.insert("X-Event-Type", subject);
-        if !ctx.correlation_id.is_empty() {
-            headers.insert("X-Correlation-Id", ctx.correlation_id.as_str());
+        if !correlation_id.is_empty() {
+            headers.insert("X-Correlation-Id", correlation_id);
         }
 
         let ack_future = self

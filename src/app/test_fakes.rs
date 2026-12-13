@@ -8,12 +8,13 @@ use uuid::Uuid;
 use crate::domain::errors::DomainError;
 use crate::domain::events::OutboundSmithEvent;
 use crate::domain::model::{ListSmithsFilter, Smith, SmithPage, Specialty};
-use crate::domain::ports::{EventPublisher, SmithTx, UnitOfWork};
+use crate::domain::ports::{SmithTx, UnitOfWork};
 
 #[derive(Default, Clone)]
 struct State {
     smiths: HashMap<Uuid, Smith>,
     processed_events: HashSet<Uuid>,
+    outbox_events: Vec<OutboundSmithEvent>,
 }
 
 #[derive(Default)]
@@ -32,6 +33,10 @@ impl InMemoryUnitOfWork {
 
     pub fn get(&self, identity_id: Uuid) -> Option<Smith> {
         self.state.lock().unwrap().smiths.get(&identity_id).cloned()
+    }
+
+    pub fn outbox_events(&self) -> Vec<OutboundSmithEvent> {
+        self.state.lock().unwrap().outbox_events.clone()
     }
 }
 
@@ -96,6 +101,11 @@ impl SmithTx for InMemoryTx {
         Ok(())
     }
 
+    async fn enqueue_event(&mut self, event: OutboundSmithEvent) -> Result<(), DomainError> {
+        self.working.outbox_events.push(event);
+        Ok(())
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), DomainError> {
         *self.shared.lock().unwrap() = self.working;
         Ok(())
@@ -110,24 +120,5 @@ impl UnitOfWork for InMemoryUnitOfWork {
             shared: Arc::clone(&self.state),
             working: snapshot,
         }))
-    }
-}
-
-#[derive(Default)]
-pub struct InMemoryEventPublisher {
-    events: Mutex<Vec<OutboundSmithEvent>>,
-}
-
-impl InMemoryEventPublisher {
-    pub fn events(&self) -> Vec<OutboundSmithEvent> {
-        self.events.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl EventPublisher for InMemoryEventPublisher {
-    async fn publish(&self, event: OutboundSmithEvent) -> Result<(), DomainError> {
-        self.events.lock().unwrap().push(event);
-        Ok(())
     }
 }

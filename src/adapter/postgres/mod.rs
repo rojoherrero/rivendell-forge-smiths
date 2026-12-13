@@ -1,3 +1,4 @@
+pub mod outbox;
 pub mod uow;
 
 use sqlx::postgres::PgPoolOptions;

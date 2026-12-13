@@ -6,16 +6,15 @@ use uuid::Uuid;
 use crate::domain::errors::DomainError;
 use crate::domain::events::{EventContext, InboundIdentityEvent, OutboundSmithEvent};
 use crate::domain::model::{rank_from_worker_roles, Availability, Rank, Role, Smith};
-use crate::domain::ports::{EventPublisher, UnitOfWork};
+use crate::domain::ports::UnitOfWork;
 
 pub struct IdentitySyncService {
     uow: Arc<dyn UnitOfWork>,
-    publisher: Arc<dyn EventPublisher>,
 }
 
 impl IdentitySyncService {
-    pub fn new(uow: Arc<dyn UnitOfWork>, publisher: Arc<dyn EventPublisher>) -> Self {
-        Self { uow, publisher }
+    pub fn new(uow: Arc<dyn UnitOfWork>) -> Self {
+        Self { uow }
     }
 
     /// Handles an inbound event from `FORGE_IDENTITY` with transactional `processed_events` deduplication.
@@ -230,18 +229,11 @@ impl IdentitySyncService {
             }
         };
 
-        tx.commit().await?;
-
         if let Some(event_to_publish) = outbound {
-            if let Err(err) = self.publisher.publish(event_to_publish).await {
-                tracing::error!(
-                    error = %err,
-                    %event_id,
-                    event_type,
-                    "failed to publish outbound FORGE_SMITHS event after DB commit"
-                );
-            }
+            tx.enqueue_event(event_to_publish).await?;
         }
+
+        tx.commit().await?;
 
         Ok(true)
     }
@@ -255,7 +247,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::app::test_fakes::{InMemoryEventPublisher, InMemoryUnitOfWork};
+    use crate::app::test_fakes::InMemoryUnitOfWork;
     use crate::domain::model::Role;
 
     fn ctx(event_id: Uuid) -> EventContext {
@@ -270,8 +262,7 @@ mod tests {
     #[tokio::test]
     async fn created_smith_provisions_profile_and_deduplicates_redelivery() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let sync = IdentitySyncService::new(uow.clone(), publisher.clone());
+        let sync = IdentitySyncService::new(uow.clone());
 
         let event_id = Uuid::new_v4();
         let identity_id = Uuid::new_v4();
@@ -288,23 +279,20 @@ mod tests {
         assert_eq!(smith.rank, Rank::Journeyman);
         assert_eq!(smith.availability, Availability::Available);
         assert!(smith.active);
-        assert_eq!(publisher.events().len(), 1);
-        assert_eq!(publisher.events()[0].subject(), "forge.smiths.v1.onboarded");
-        assert_eq!(
-            publisher.events()[0].ctx().causation_id,
-            event_id.to_string()
-        );
+        let events = uow.outbox_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].subject(), "forge.smiths.v1.onboarded");
+        assert_eq!(events[0].ctx().causation_id, event_id.to_string());
 
         // Redelivering the exact same event_id must be a strict no-op.
         assert!(!sync.handle_event(event).await.unwrap());
-        assert_eq!(publisher.events().len(), 1);
+        assert_eq!(uow.outbox_events().len(), 1);
     }
 
     #[tokio::test]
     async fn created_patron_is_ignored_without_creating_smith() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let sync = IdentitySyncService::new(uow.clone(), publisher.clone());
+        let sync = IdentitySyncService::new(uow.clone());
 
         let identity_id = Uuid::new_v4();
         let event = InboundIdentityEvent::Created {
@@ -317,14 +305,13 @@ mod tests {
 
         assert!(sync.handle_event(event).await.unwrap());
         assert!(uow.get(identity_id).is_none());
-        assert!(publisher.events().is_empty());
+        assert!(uow.outbox_events().is_empty());
     }
 
     #[tokio::test]
     async fn roles_updated_promotes_and_deactivates_on_role_removal() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let sync = IdentitySyncService::new(uow.clone(), publisher.clone());
+        let sync = IdentitySyncService::new(uow.clone());
 
         let identity_id = Uuid::new_v4();
         sync.handle_event(InboundIdentityEvent::Created {
@@ -366,7 +353,8 @@ mod tests {
         assert_eq!(removed.availability, Availability::Unavailable);
         assert!(removed.deactivated_at.is_some());
 
-        let subjects: Vec<&str> = publisher.events().iter().map(|e| e.subject()).collect();
+        let events = uow.outbox_events();
+        let subjects: Vec<&str> = events.iter().map(|e| e.subject()).collect();
         assert_eq!(
             subjects,
             vec![
@@ -380,8 +368,7 @@ mod tests {
     #[tokio::test]
     async fn roles_updated_provisions_stub_when_patron_becomes_smith() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let sync = IdentitySyncService::new(uow.clone(), publisher.clone());
+        let sync = IdentitySyncService::new(uow.clone());
 
         let identity_id = Uuid::new_v4();
         sync.handle_event(InboundIdentityEvent::RolesUpdated {
@@ -396,15 +383,15 @@ mod tests {
         let smith = uow.get(identity_id).expect("stub smith should be created");
         assert!(smith.display_name.starts_with("Smith "));
         assert_eq!(smith.rank, Rank::Journeyman);
-        assert_eq!(publisher.events().len(), 1);
-        assert_eq!(publisher.events()[0].subject(), "forge.smiths.v1.onboarded");
+        let events = uow.outbox_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].subject(), "forge.smiths.v1.onboarded");
     }
 
     #[tokio::test]
     async fn identity_deactivated_marks_smith_inactive_with_reason() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let sync = IdentitySyncService::new(uow.clone(), publisher.clone());
+        let sync = IdentitySyncService::new(uow.clone());
 
         let identity_id = Uuid::new_v4();
         sync.handle_event(InboundIdentityEvent::Created {
@@ -428,7 +415,7 @@ mod tests {
         let smith = uow.get(identity_id).unwrap();
         assert!(!smith.active);
         assert_eq!(smith.availability, Availability::Unavailable);
-        match publisher.events().last().unwrap() {
+        match uow.outbox_events().last().unwrap() {
             OutboundSmithEvent::Deactivated { reason, .. } => assert_eq!(reason, "Departed west"),
             other => panic!("expected Deactivated event, got {other:?}"),
         }

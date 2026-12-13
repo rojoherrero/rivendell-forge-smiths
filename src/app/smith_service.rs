@@ -8,16 +8,15 @@ use crate::domain::events::{EventContext, OutboundSmithEvent};
 use crate::domain::model::{
     normalize_specialties, Availability, Claims, ListSmithsFilter, ProfilePatch, Smith, SmithPage,
 };
-use crate::domain::ports::{EventPublisher, UnitOfWork};
+use crate::domain::ports::UnitOfWork;
 
 pub struct SmithService {
     uow: Arc<dyn UnitOfWork>,
-    publisher: Arc<dyn EventPublisher>,
 }
 
 impl SmithService {
-    pub fn new(uow: Arc<dyn UnitOfWork>, publisher: Arc<dyn EventPublisher>) -> Self {
-        Self { uow, publisher }
+    pub fn new(uow: Arc<dyn UnitOfWork>) -> Self {
+        Self { uow }
     }
 
     pub async fn list_smiths(
@@ -139,7 +138,6 @@ impl SmithService {
             tx.replace_specialties(smith.identity_id, &smith.specialties)
                 .await?;
         }
-        tx.commit().await?;
 
         let event = OutboundSmithEvent::ProfileUpdated {
             ctx: EventContext {
@@ -154,17 +152,8 @@ impl SmithService {
             specialties: smith.specialties.clone(),
             bio: smith.bio.clone(),
         };
-
-        if let Err(err) = self.publisher.publish(event).await {
-            tracing::error!(
-                error = %err,
-                identity_id = %smith.identity_id,
-                "failed to publish SmithProfileUpdated event after DB commit"
-            );
-            return Err(DomainError::Unavailable(
-                "failed to publish smith profile updated event".to_string(),
-            ));
-        }
+        tx.enqueue_event(event).await?;
+        tx.commit().await?;
 
         Ok(smith)
     }
@@ -204,7 +193,6 @@ impl SmithService {
         smith.updated_at = now;
 
         tx.upsert_smith(&smith).await?;
-        tx.commit().await?;
 
         let event = OutboundSmithEvent::AvailabilityChanged {
             ctx: EventContext {
@@ -217,17 +205,8 @@ impl SmithService {
             previous_availability: previous,
             current_availability: smith.availability,
         };
-
-        if let Err(err) = self.publisher.publish(event).await {
-            tracing::error!(
-                error = %err,
-                identity_id = %smith.identity_id,
-                "failed to publish SmithAvailabilityChanged event after DB commit"
-            );
-            return Err(DomainError::Unavailable(
-                "failed to publish smith availability changed event".to_string(),
-            ));
-        }
+        tx.enqueue_event(event).await?;
+        tx.commit().await?;
 
         Ok(smith)
     }
@@ -241,7 +220,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::app::test_fakes::{InMemoryEventPublisher, InMemoryUnitOfWork};
+    use crate::app::test_fakes::InMemoryUnitOfWork;
     use crate::domain::model::{Rank, Role, Specialty};
 
     fn seed_smith(uow: &InMemoryUnitOfWork, active: bool) -> Smith {
@@ -278,8 +257,7 @@ mod tests {
     #[tokio::test]
     async fn steward_enriches_profile_and_emits_event() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let service = SmithService::new(uow.clone(), publisher.clone());
+        let service = SmithService::new(uow.clone());
         let smith = seed_smith(&uow, true);
 
         let updated = service
@@ -309,7 +287,7 @@ mod tests {
         );
         assert_eq!(updated.bio, "Forger of the Three");
 
-        let events = publisher.events();
+        let events = uow.outbox_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].subject(), "forge.smiths.v1.profile_updated");
         assert_eq!(events[0].ctx().correlation_id, "corr-1");
@@ -318,8 +296,7 @@ mod tests {
     #[tokio::test]
     async fn noop_profile_update_emits_no_event() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let service = SmithService::new(uow.clone(), publisher.clone());
+        let service = SmithService::new(uow.clone());
         let smith = seed_smith(&uow, true);
 
         let updated = service
@@ -336,14 +313,13 @@ mod tests {
             .expect("noop should succeed");
 
         assert_eq!(updated.rank, Rank::Journeyman);
-        assert!(publisher.events().is_empty());
+        assert!(uow.outbox_events().is_empty());
     }
 
     #[tokio::test]
     async fn regular_smith_cannot_enrich_profile() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let service = SmithService::new(uow.clone(), publisher);
+        let service = SmithService::new(uow.clone());
         let smith = seed_smith(&uow, true);
 
         let err = service
@@ -365,8 +341,7 @@ mod tests {
     #[tokio::test]
     async fn smith_updates_own_availability_but_not_others() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let service = SmithService::new(uow.clone(), publisher.clone());
+        let service = SmithService::new(uow.clone());
         let smith = seed_smith(&uow, true);
 
         let updated = service
@@ -379,11 +354,9 @@ mod tests {
             .await
             .expect("self update should succeed");
         assert_eq!(updated.availability, Availability::Forging);
-        assert_eq!(publisher.events().len(), 1);
-        assert_eq!(
-            publisher.events()[0].subject(),
-            "forge.smiths.v1.availability_changed"
-        );
+        let events = uow.outbox_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].subject(), "forge.smiths.v1.availability_changed");
 
         let err = service
             .update_availability(
@@ -400,8 +373,7 @@ mod tests {
     #[tokio::test]
     async fn modifying_inactive_smith_returns_conflict() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let service = SmithService::new(uow.clone(), publisher);
+        let service = SmithService::new(uow.clone());
         let smith = seed_smith(&uow, false);
 
         let err = service
@@ -420,8 +392,7 @@ mod tests {
     #[tokio::test]
     async fn patron_cannot_call_get_my_profile() {
         let uow = Arc::new(InMemoryUnitOfWork::default());
-        let publisher = Arc::new(InMemoryEventPublisher::default());
-        let service = SmithService::new(uow, publisher);
+        let service = SmithService::new(uow);
 
         let err = service
             .get_my_profile(&claims(Uuid::new_v4(), vec![Role::Patron]))

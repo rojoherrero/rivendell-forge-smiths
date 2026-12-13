@@ -6,14 +6,18 @@ use anyhow::Context;
 use async_nats::connection::State as NatsState;
 use async_trait::async_trait;
 use sqlx::PgPool;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tracing_subscriber::EnvFilter;
 
 use rivendell_forge_smiths::adapter::http::router::{build_router, AppState};
 use rivendell_forge_smiths::adapter::jwks::JwksTokenVerifier;
-use rivendell_forge_smiths::adapter::nats::consumer::run_identity_consumer;
+use rivendell_forge_smiths::adapter::nats::consumer::{
+    run_identity_consumer, IdentityConsumerConfig,
+};
+use rivendell_forge_smiths::adapter::nats::dlq::{ensure_dlq_stream, NatsDeadLetterPublisher};
 use rivendell_forge_smiths::adapter::nats::publisher::{ensure_smiths_stream, NatsEventPublisher};
 use rivendell_forge_smiths::adapter::postgres::connect_and_migrate;
+use rivendell_forge_smiths::adapter::postgres::outbox::{OutboxRelay, OutboxRelayConfig};
 use rivendell_forge_smiths::adapter::postgres::uow::PostgresUnitOfWork;
 use rivendell_forge_smiths::app::identity_sync::IdentitySyncService;
 use rivendell_forge_smiths::app::smith_service::SmithService;
@@ -100,7 +104,14 @@ async fn main() -> anyhow::Result<()> {
     ensure_smiths_stream(&jetstream, &cfg.smiths_stream_name)
         .await
         .context("ensure FORGE_SMITHS JetStream stream")?;
-    tracing::info!(stream = %cfg.smiths_stream_name, "nats jetstream connected");
+    ensure_dlq_stream(&jetstream, &cfg.dlq_stream_name)
+        .await
+        .context("ensure FORGE_DLQ JetStream stream")?;
+    tracing::info!(
+        stream = %cfg.smiths_stream_name,
+        dlq_stream = %cfg.dlq_stream_name,
+        "nats jetstream connected"
+    );
 
     let jwks_verifier = Arc::new(
         JwksTokenVerifier::new(
@@ -123,19 +134,36 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(url = %cfg.identity_jwks_url, "initial JWKS fetched");
     }
 
-    let uow = Arc::new(PostgresUnitOfWork::new(pool.clone()));
+    let outbox_notify = Arc::new(Notify::new());
+    let uow = Arc::new(PostgresUnitOfWork::with_outbox_notify(
+        pool.clone(),
+        outbox_notify.clone(),
+    ));
     let publisher = Arc::new(NatsEventPublisher::new(jetstream.clone()));
-    let smith_service = Arc::new(SmithService::new(uow.clone(), publisher.clone()));
-    let sync_service = Arc::new(IdentitySyncService::new(uow, publisher));
-    let readiness = Arc::new(DepsReadinessChecker { pool, nats_client });
+    let dlq_publisher = Arc::new(NatsDeadLetterPublisher::new(jetstream.clone(), "smiths"));
+    let smith_service = Arc::new(SmithService::new(uow.clone()));
+    let sync_service = Arc::new(IdentitySyncService::new(uow));
+    let readiness = Arc::new(DepsReadinessChecker {
+        pool: pool.clone(),
+        nats_client,
+    });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let outbox_relay =
+        OutboxRelay::new(pool, publisher, outbox_notify, OutboxRelayConfig::default());
+    let relay_handle = tokio::spawn(outbox_relay.run(shutdown_rx.clone()));
+
     let consumer_handle = tokio::spawn(run_identity_consumer(
         jetstream,
-        cfg.identity_stream_name.clone(),
-        cfg.consumer_name.clone(),
+        IdentityConsumerConfig {
+            stream_name: cfg.identity_stream_name.clone(),
+            consumer_name: cfg.consumer_name.clone(),
+            max_deliver: cfg.nats_max_deliver,
+            nak_delay: cfg.nats_nak_delay,
+        },
         sync_service,
+        dlq_publisher,
         shutdown_rx,
     ));
 
@@ -157,6 +185,7 @@ async fn main() -> anyhow::Result<()> {
         .context("http server error")?;
 
     let _ = consumer_handle.await;
+    let _ = relay_handle.await;
     tracing::info!("smiths service shut down cleanly");
     Ok(())
 }

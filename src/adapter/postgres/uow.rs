@@ -1,22 +1,37 @@
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::adapter::nats::codec::encode_smith_event;
 use crate::domain::errors::DomainError;
+use crate::domain::events::OutboundSmithEvent;
 use crate::domain::model::{Availability, ListSmithsFilter, Rank, Smith, SmithPage, Specialty};
 use crate::domain::ports::{SmithTx, UnitOfWork};
 
 pub struct PostgresUnitOfWork {
     pool: PgPool,
+    outbox_notify: Option<Arc<Notify>>,
 }
 
 impl PostgresUnitOfWork {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            outbox_notify: None,
+        }
+    }
+
+    pub fn with_outbox_notify(pool: PgPool, outbox_notify: Arc<Notify>) -> Self {
+        Self {
+            pool,
+            outbox_notify: Some(outbox_notify),
+        }
     }
 }
 
@@ -29,12 +44,18 @@ impl UnitOfWork for PostgresUnitOfWork {
             .await
             .map_err(|e| DomainError::Internal(format!("begin postgres tx: {e}")))?;
 
-        Ok(Box::new(PostgresTx { tx }))
+        Ok(Box::new(PostgresTx {
+            tx,
+            outbox_notify: self.outbox_notify.clone(),
+            enqueued: false,
+        }))
     }
 }
 
 struct PostgresTx {
     tx: Transaction<'static, Postgres>,
+    outbox_notify: Option<Arc<Notify>>,
+    enqueued: bool,
 }
 
 #[derive(FromRow)]
@@ -306,10 +327,41 @@ impl SmithTx for PostgresTx {
         Ok(())
     }
 
+    async fn enqueue_event(&mut self, event: OutboundSmithEvent) -> Result<(), DomainError> {
+        let subject = event.subject();
+        let ctx = event.ctx();
+        let payload = encode_smith_event(&event);
+
+        sqlx::query(
+            "INSERT INTO outbox_events (
+                event_id, subject, correlation_id, payload, created_at, next_attempt_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $5)",
+        )
+        .bind(ctx.event_id)
+        .bind(subject)
+        .bind(&ctx.correlation_id)
+        .bind(&payload)
+        .bind(ctx.occurred_at)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| DomainError::Internal(format!("enqueue outbox event {subject}: {e}")))?;
+
+        self.enqueued = true;
+        Ok(())
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), DomainError> {
         self.tx
             .commit()
             .await
-            .map_err(|e| DomainError::Internal(format!("commit postgres tx: {e}")))
+            .map_err(|e| DomainError::Internal(format!("commit postgres tx: {e}")))?;
+
+        if self.enqueued {
+            if let Some(notify) = self.outbox_notify {
+                notify.notify_one();
+            }
+        }
+        Ok(())
     }
 }
