@@ -1,0 +1,10 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Local environment overrides
+.env
+
+# Editor / OS
+.DS_Store
+*.swp
