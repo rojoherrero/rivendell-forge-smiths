@@ -14,6 +14,7 @@ pub struct Config {
     pub identity_stream_name: String,
     pub smiths_stream_name: String,
     pub consumer_name: String,
+    pub log_dir: Option<String>,
 }
 
 impl Config {
@@ -58,6 +59,8 @@ impl Config {
         let consumer_name =
             env::var("NATS_CONSUMER_NAME").unwrap_or_else(|_| "smiths-identity-sync".to_string());
 
+        let log_dir = env::var("LOG_DIR").ok().filter(|v| !v.trim().is_empty());
+
         Self {
             port,
             database_url,
@@ -70,6 +73,7 @@ impl Config {
             identity_stream_name,
             smiths_stream_name,
             consumer_name,
+            log_dir,
         }
     }
 }

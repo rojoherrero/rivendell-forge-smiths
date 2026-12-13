@@ -20,6 +20,7 @@ use rivendell_forge_smiths::app::smith_service::SmithService;
 use rivendell_forge_smiths::config::Config;
 use rivendell_forge_smiths::domain::errors::DomainError;
 use rivendell_forge_smiths::domain::ports::ReadinessChecker;
+use rivendell_forge_smiths::logging::{DailyFileWriter, StdoutAndDailyFile};
 
 struct DepsReadinessChecker {
     pool: PgPool,
@@ -69,13 +70,23 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(code);
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,rivendell_forge_smiths=info")),
-        )
-        .json()
-        .init();
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,rivendell_forge_smiths=info"));
+
+    if let Some(log_dir) = &cfg.log_dir {
+        let daily_writer = DailyFileWriter::new(log_dir, "smiths")
+            .with_context(|| format!("initialize daily file logger in {log_dir}"))?;
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(StdoutAndDailyFile::new(daily_writer))
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .json()
+            .init();
+    }
 
     let pool = connect_and_migrate(&cfg.database_url)
         .await
