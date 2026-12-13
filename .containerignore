@@ -1,0 +1,9 @@
+.git
+target
+dev
+README.md
+AGENTS.md
+Makefile
+buf.gen.yaml
+Containerfile
+.containerignore

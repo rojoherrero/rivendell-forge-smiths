@@ -1,9 +1,54 @@
 # `rivendell-forge-smiths` (Rust — Slice 2)
 
-Forge workforce management microservice for **The Forge of Rivendell** — manages smith profiles (craft specialties, forge rank, availability, active assignments), authenticates callers statelessly via `identity`'s Ed25519 JWKS, and reacts idempotently to identity lifecycle events over NATS JetStream.
+Forge workforce management microservice for **The Forge of Rivendell** — manages smith profiles (craft specialties, forge rank, availability, active status), authenticates callers statelessly via `identity`'s Ed25519 JWKS, and reacts idempotently to identity lifecycle events over NATS JetStream.
 
+## Architecture & Flow
+
+```mermaid
+flowchart LR
+    Client["Client / Bruno"] -->|"Bearer Ed25519 JWT"| HTTP["HTTP Adapter (Axum :8082)"]
+    Identity["rivendell-forge-identity (Go :8081)"] -. "GET /.well-known/jwks.json (cached)" .-> JWKS["JWKS Verifier (reqwest + rustls)"]
+    HTTP --> JWKS
+    HTTP --> App["Application Services (SmithService / IdentitySyncService)"]
+
+    NATS["NATS JetStream"] -. "FORGE_IDENTITY (Protobuf pull consumer)" .-> Consumer["NATS Consumer Adapter"]
+    Consumer --> App
+
+    App -->|"UnitOfWork (TxScope)"| PG["Postgres Adapter (sqlx runtime + embedded migrations)"]
+    PG --> DB[("PostgreSQL (smiths schema)")]
+    App -->|"FORGE_SMITHS (Protobuf)"| Pub["NATS Publisher Adapter"]
+    Pub --> NATS
+```
+
+### Contracts & ADRs
 - **Architecture & ADRs:** [rivendell-forge-docs](https://github.com/rojoherrero/rivendell-forge-docs)
+  - [Spec 002 — Smiths Service](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/specs/002-smiths-service.md)
+  - [OpenAPI v1 (`smiths-v1.yaml`)](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/openapi/smiths-v1.yaml)
+  - [Bruno Manual Test Guide (`bruno/smiths-v1`)](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/bruno/README.md)
+  - [Protobuf Events (`forge/smiths/v1/events.proto`)](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/proto/forge/smiths/v1/events.proto)
   - [ADR 0003 — Identity & Smiths Boundary](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0003-auth-and-workforce-boundary.md)
   - [ADR 0005 — Pragmatic Hexagonal Architecture & Unit of Work](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0005-service-internal-architecture.md)
   - [ADR 0007 — Rust Service Baseline & Testing](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0007-rust-service-stack-and-testing.md)
-- **Status:** Initialized (pending Slice 2 specification & contracts).
+
+## Quick Start (Local)
+
+1. Boot the full stack (Postgres, NATS, `identity`, and `smiths`) from `../rivendell-forge-docs/infra/`:
+   ```bash
+   cd ../rivendell-forge-docs/infra
+   podman-compose down
+   podman volume rm rivendell-forge_postgres_data rivendell-forge_nats_data 2>/dev/null || true
+   podman-compose up -d --build
+   ```
+   *(Or start just `postgres nats` and run `cargo run` natively on `:8082`.)*
+2. Run manual end-to-end tests using the native **Bruno** collection in `../rivendell-forge-docs/bruno/smiths-v1/` (see the full [Bruno guide](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/bruno/README.md)).
+
+## Quality Gates & Commands
+
+```bash
+make gen-proto         # Regenerate Rust Protobuf types via Buf container
+make fmt               # cargo fmt --check
+make lint              # cargo clippy --all-targets -- -D warnings
+make test              # Fast unit tests (in-memory fakes)
+make test-integration  # End-to-end Postgres + NATS tests (requires Compose infra)
+make build-image       # Build slim static musl + distroless OCI container
+```
