@@ -34,3 +34,11 @@ Chronological record of completed slices, refactors, verification results, and m
   - `adapter/postgres/outbox/relay.rs`: **82.35%**
   - `adapter/nats/consumer/processor.rs`: **80.22%**
 - **Verification:** `make fmt` clean, `make lint` (`clippy --all-targets -- -D warnings`) clean, `make test` & `make coverage` green (`coverage/index.html` + `coverage/lcov.info`), `cargo test --test integration_test --no-run` clean, `make build-image` (`localhost/rivendell-forge-smiths:local`). *(Live Postgres/NATS `make test-integration` scheduled for isolated ephemeral execution in Slice 4.5.)*
+
+
+---
+
+## 2026-12-18 — Slice 4.5: Ephemeral Integration Test Stack
+
+- Wired `make test-integration` in `Makefile` to run `cargo test -- --ignored --test-threads=1 --nocapture` via `../rivendell-forge-docs/infra/run-with-test-infra.sh` against the RAM-backed `tmpfs` test stack (`127.0.0.1:5433` Postgres + `127.0.0.1:4223` NATS JetStream).
+- Verified both integration tests (`smiths_end_to_end_postgres_nats_and_http`, `smiths_poison_pill_and_max_deliver_route_to_dlq`) pass cleanly in `0.61s` with automatic teardown.

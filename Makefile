@@ -1,5 +1,8 @@
 PROTO_SRC := ../rivendell-forge-docs/proto
 COVERAGE_IGNORE := (src/gen/|tests/|/tests\.rs$$|test_fakes\.rs$$)
+TEST_INFRA := ../rivendell-forge-docs/infra/run-with-test-infra.sh
+TEST_DATABASE_URL ?= postgres://smiths_user:smiths_dev_pass@127.0.0.1:5433/rivendell_forge?sslmode=disable
+TEST_NATS_URL ?= nats://127.0.0.1:4223
 
 .PHONY: gen-proto fmt lint test coverage test-integration build-image
 
@@ -31,7 +34,7 @@ coverage:
 	@echo "LCOV report: coverage/lcov.info"
 
 test-integration:
-	cargo test -- --ignored --nocapture
+	DATABASE_URL="$(TEST_DATABASE_URL)" NATS_URL="$(TEST_NATS_URL)" $(TEST_INFRA) cargo test -- --ignored --test-threads=1 --nocapture
 
 build-image:
 	podman build --network=host -t rivendell-forge-smiths:local -f Containerfile .
