@@ -5,18 +5,36 @@ use uuid::Uuid;
 
 use crate::domain::errors::DomainError;
 
+pub(crate) fn smiths_stream_config(stream_name: &str) -> stream::Config {
+    stream::Config {
+        name: stream_name.to_string(),
+        subjects: vec!["forge.smiths.v1.>".to_string()],
+        ..Default::default()
+    }
+}
+
 pub async fn ensure_smiths_stream(
     jetstream: &jetstream::Context,
     stream_name: &str,
 ) -> Result<(), anyhow::Error> {
-    let config = stream::Config {
-        name: stream_name.to_string(),
-        subjects: vec!["forge.smiths.v1.>".to_string()],
-        ..Default::default()
-    };
-
-    jetstream.get_or_create_stream(config).await?;
+    jetstream
+        .get_or_create_stream(smiths_stream_config(stream_name))
+        .await?;
     Ok(())
+}
+
+pub(crate) fn build_publish_headers(
+    subject: &str,
+    event_id: Uuid,
+    correlation_id: &str,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(NATS_MESSAGE_ID, event_id.to_string().as_str());
+    headers.insert("X-Event-Type", subject);
+    if !correlation_id.is_empty() {
+        headers.insert("X-Correlation-Id", correlation_id);
+    }
+    headers
 }
 
 /// Low-level publisher used by the Transactional Outbox relay to emit
@@ -51,12 +69,7 @@ impl RawEventPublisher for NatsEventPublisher {
         correlation_id: &str,
         payload: Vec<u8>,
     ) -> Result<(), DomainError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(NATS_MESSAGE_ID, event_id.to_string().as_str());
-        headers.insert("X-Event-Type", subject);
-        if !correlation_id.is_empty() {
-            headers.insert("X-Correlation-Id", correlation_id);
-        }
+        let headers = build_publish_headers(subject, event_id, correlation_id);
 
         let ack_future = self
             .jetstream

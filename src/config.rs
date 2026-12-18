@@ -22,61 +22,61 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Self {
-        let port = env::var("PORT")
-            .ok()
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let port = lookup("PORT")
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(8082);
 
-        let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
+        let database_url = lookup("DATABASE_URL").unwrap_or_else(|| {
             "postgres://smiths_user:smiths_dev_pass@localhost:5432/rivendell_forge?sslmode=disable"
                 .to_string()
         });
 
-        let nats_url = env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string());
+        let nats_url = lookup("NATS_URL").unwrap_or_else(|| "nats://localhost:4222".to_string());
 
-        let identity_jwks_url = env::var("IDENTITY_JWKS_URL")
-            .unwrap_or_else(|_| "http://localhost:8081/.well-known/jwks.json".to_string());
+        let identity_jwks_url = lookup("IDENTITY_JWKS_URL")
+            .unwrap_or_else(|| "http://localhost:8081/.well-known/jwks.json".to_string());
 
         let jwt_issuer =
-            env::var("JWT_ISSUER").unwrap_or_else(|_| "rivendell-forge-identity".to_string());
+            lookup("JWT_ISSUER").unwrap_or_else(|| "rivendell-forge-identity".to_string());
 
-        let jwt_audience =
-            env::var("JWT_AUDIENCE").unwrap_or_else(|_| "rivendell-forge".to_string());
+        let jwt_audience = lookup("JWT_AUDIENCE").unwrap_or_else(|| "rivendell-forge".to_string());
 
-        let jwks_cache_ttl_secs = env::var("JWKS_CACHE_TTL_SECS")
-            .ok()
+        let jwks_cache_ttl_secs = lookup("JWKS_CACHE_TTL_SECS")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(300);
 
-        let jwks_min_refresh_secs = env::var("JWKS_MIN_REFRESH_SECS")
-            .ok()
+        let jwks_min_refresh_secs = lookup("JWKS_MIN_REFRESH_SECS")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(10);
 
         let identity_stream_name =
-            env::var("IDENTITY_STREAM_NAME").unwrap_or_else(|_| "FORGE_IDENTITY".to_string());
+            lookup("IDENTITY_STREAM_NAME").unwrap_or_else(|| "FORGE_IDENTITY".to_string());
 
         let smiths_stream_name =
-            env::var("SMITHS_STREAM_NAME").unwrap_or_else(|_| "FORGE_SMITHS".to_string());
+            lookup("SMITHS_STREAM_NAME").unwrap_or_else(|| "FORGE_SMITHS".to_string());
 
-        let dlq_stream_name =
-            env::var("DLQ_STREAM_NAME").unwrap_or_else(|_| "FORGE_DLQ".to_string());
+        let dlq_stream_name = lookup("DLQ_STREAM_NAME").unwrap_or_else(|| "FORGE_DLQ".to_string());
 
         let consumer_name =
-            env::var("NATS_CONSUMER_NAME").unwrap_or_else(|_| "smiths-identity-sync".to_string());
+            lookup("NATS_CONSUMER_NAME").unwrap_or_else(|| "smiths-identity-sync".to_string());
 
-        let nats_max_deliver = env::var("NATS_MAX_DELIVER")
-            .ok()
+        let nats_max_deliver = lookup("NATS_MAX_DELIVER")
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(5);
 
-        let nats_nak_delay_ms = env::var("NATS_NAK_DELAY_MS")
-            .ok()
+        let nats_nak_delay_ms = lookup("NATS_NAK_DELAY_MS")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(2000);
 
-        let log_dir = env::var("LOG_DIR").ok().filter(|v| !v.trim().is_empty());
+        let log_dir = lookup("LOG_DIR").filter(|v| !v.trim().is_empty());
 
         Self {
             port,

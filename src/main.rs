@@ -18,7 +18,7 @@ use rivendell_forge_smiths::adapter::nats::dlq::{ensure_dlq_stream, NatsDeadLett
 use rivendell_forge_smiths::adapter::nats::publisher::{ensure_smiths_stream, NatsEventPublisher};
 use rivendell_forge_smiths::adapter::postgres::connect_and_migrate;
 use rivendell_forge_smiths::adapter::postgres::outbox::{OutboxRelay, OutboxRelayConfig};
-use rivendell_forge_smiths::adapter::postgres::uow::PostgresUnitOfWork;
+use rivendell_forge_smiths::adapter::postgres::unit_of_work::PostgresUnitOfWork;
 use rivendell_forge_smiths::app::identity_sync::IdentitySyncService;
 use rivendell_forge_smiths::app::smith_service::SmithService;
 use rivendell_forge_smiths::config::Config;
@@ -51,6 +51,10 @@ impl ReadinessChecker for DepsReadinessChecker {
 
 async fn run_healthcheck(port: u16) -> i32 {
     let url = format!("http://127.0.0.1:{port}/healthz");
+    run_healthcheck_url(&url).await
+}
+
+async fn run_healthcheck_url(url: &str) -> i32 {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -59,7 +63,7 @@ async fn run_healthcheck(port: u16) -> i32 {
         Err(_) => return 1,
     };
 
-    match client.get(&url).send().await {
+    match client.get(url).send().await {
         Ok(resp) if resp.status().is_success() => 0,
         _ => 1,
     }
@@ -214,4 +218,33 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
 
     tracing::info!("shutdown signal received");
     let _ = shutdown_tx.send(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use axum::Router;
+    use tokio::net::TcpListener;
+
+    use super::{run_healthcheck, run_healthcheck_url};
+
+    #[tokio::test]
+    async fn healthcheck_url_reports_ok_error_and_unreachable() {
+        let app = Router::new()
+            .route("/healthz", get(|| async { StatusCode::OK }))
+            .route("/ok", get(|| async { StatusCode::OK }))
+            .route("/fail", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert_eq!(run_healthcheck(addr.port()).await, 0);
+        assert_eq!(run_healthcheck_url(&format!("http://{addr}/ok")).await, 0);
+        assert_eq!(run_healthcheck_url(&format!("http://{addr}/fail")).await, 1);
+        assert_eq!(run_healthcheck_url("http://127.0.0.1:1/healthz").await, 1);
+    }
 }

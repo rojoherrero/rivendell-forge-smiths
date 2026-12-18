@@ -1,17 +1,18 @@
-use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::adapter::nats::codec::encode_smith_event;
+use crate::adapter::postgres::mapping::{
+    hydrate_smiths, parse_specialties, push_list_filters, SmithRow, SpecialtyRow,
+};
 use crate::domain::errors::DomainError;
 use crate::domain::events::OutboundSmithEvent;
-use crate::domain::model::{Availability, ListSmithsFilter, Rank, Smith, SmithPage, Specialty};
+use crate::domain::model::{ListSmithsFilter, Smith, SmithPage, Specialty};
 use crate::domain::ports::{SmithTx, UnitOfWork};
 
 pub struct PostgresUnitOfWork {
@@ -56,86 +57,6 @@ struct PostgresTx {
     tx: Transaction<'static, Postgres>,
     outbox_notify: Option<Arc<Notify>>,
     enqueued: bool,
-}
-
-#[derive(FromRow)]
-struct SmithRow {
-    identity_id: Uuid,
-    email: String,
-    display_name: String,
-    rank: String,
-    availability: String,
-    active: bool,
-    bio: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    deactivated_at: Option<DateTime<Utc>>,
-}
-
-#[derive(FromRow)]
-struct SpecialtyRow {
-    identity_id: Uuid,
-    specialty: String,
-}
-
-impl SmithRow {
-    fn into_domain(self, specialties: Vec<Specialty>) -> Result<Smith, DomainError> {
-        let rank = Rank::from_str(&self.rank)
-            .map_err(|e| DomainError::Internal(format!("corrupt rank in db: {e}")))?;
-        let availability = Availability::from_str(&self.availability)
-            .map_err(|e| DomainError::Internal(format!("corrupt availability in db: {e}")))?;
-
-        Ok(Smith {
-            identity_id: self.identity_id,
-            email: self.email,
-            display_name: self.display_name,
-            rank,
-            availability,
-            active: self.active,
-            specialties,
-            bio: self.bio,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-            deactivated_at: self.deactivated_at,
-        })
-    }
-}
-
-fn push_list_filters<'a>(qb: &mut QueryBuilder<'a, Postgres>, filter: &'a ListSmithsFilter) {
-    let mut has_where = false;
-    let mut sep = |qb: &mut QueryBuilder<'a, Postgres>| {
-        if has_where {
-            qb.push(" AND ");
-        } else {
-            qb.push(" WHERE ");
-            has_where = true;
-        }
-    };
-
-    if let Some(active) = filter.active {
-        sep(qb);
-        qb.push("s.active = ").push_bind(active);
-    }
-
-    if let Some(rank) = filter.rank {
-        sep(qb);
-        qb.push("s.rank = ").push_bind(rank.as_str());
-    }
-
-    if let Some(availability) = filter.availability {
-        sep(qb);
-        qb.push("s.availability = ")
-            .push_bind(availability.as_str());
-    }
-
-    if let Some(specialty) = filter.specialty {
-        sep(qb);
-        qb.push(
-            "EXISTS (SELECT 1 FROM smith_specialties sp WHERE sp.identity_id = s.identity_id AND sp.specialty = ",
-        )
-        .push_bind(specialty.as_str())
-        .push(")");
-    }
 }
 
 #[async_trait]
@@ -189,15 +110,7 @@ impl SmithTx for PostgresTx {
         .await
         .map_err(|e| DomainError::Internal(format!("find_by_id specialties: {e}")))?;
 
-        let mut specialties = Vec::with_capacity(spec_rows.len());
-        for (raw,) in spec_rows {
-            specialties.push(
-                Specialty::from_str(&raw)
-                    .map_err(|e| DomainError::Internal(format!("corrupt specialty in db: {e}")))?,
-            );
-        }
-        specialties.sort();
-
+        let specialties = parse_specialties(spec_rows)?;
         Ok(Some(smith_row.into_domain(specialties)?))
     }
 
@@ -249,20 +162,7 @@ impl SmithTx for PostgresTx {
         .await
         .map_err(|e| DomainError::Internal(format!("list specialties: {e}")))?;
 
-        let mut specs_by_id: HashMap<Uuid, Vec<Specialty>> = HashMap::new();
-        for row in spec_rows {
-            let spec = Specialty::from_str(&row.specialty)
-                .map_err(|e| DomainError::Internal(format!("corrupt specialty in db: {e}")))?;
-            specs_by_id.entry(row.identity_id).or_default().push(spec);
-        }
-
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            let mut specs = specs_by_id.remove(&row.identity_id).unwrap_or_default();
-            specs.sort();
-            items.push(row.into_domain(specs)?);
-        }
-
+        let items = hydrate_smiths(rows, spec_rows)?;
         Ok(SmithPage { items, total })
     }
 

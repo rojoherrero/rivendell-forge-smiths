@@ -49,6 +49,7 @@ make gen-proto         # Regenerate Rust Protobuf types via Buf container
 make fmt               # cargo fmt --check
 make lint              # cargo clippy --all-targets -- -D warnings
 make test              # Fast unit tests (in-memory fakes)
+make coverage          # Unit coverage report (terminal + coverage/index.html + coverage/lcov.info)
 make test-integration  # End-to-end Postgres + NATS tests (requires Compose infra)
 make build-image       # Build slim static musl + distroless OCI container
 ```

@@ -1,0 +1,234 @@
+mod processor;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_nats::header::NATS_MESSAGE_ID;
+use async_nats::jetstream::{self, consumer, AckKind};
+use async_trait::async_trait;
+use futures::StreamExt;
+use tokio::sync::watch;
+
+use crate::adapter::nats::dlq::DeadLetterPublisher;
+use crate::app::identity_sync::IdentitySyncService;
+use crate::domain::errors::DomainError;
+use crate::domain::events::InboundIdentityEvent;
+
+pub use processor::{process_identity_message, IncomingMessage, MessageDisposition};
+
+#[derive(Debug, Clone)]
+pub struct IdentityConsumerConfig {
+    pub stream_name: String,
+    pub consumer_name: String,
+    pub max_deliver: i64,
+    pub nak_delay: Duration,
+}
+
+/// Narrow DIP port consumed by the NATS JetStream consumer.
+#[async_trait]
+pub trait IdentityEventHandler: Send + Sync {
+    async fn handle_event(&self, event: InboundIdentityEvent) -> Result<bool, DomainError>;
+}
+
+#[async_trait]
+impl IdentityEventHandler for IdentitySyncService {
+    async fn handle_event(&self, event: InboundIdentityEvent) -> Result<bool, DomainError> {
+        IdentitySyncService::handle_event(self, event).await
+    }
+}
+
+/// Runs the durable JetStream pull consumer for `FORGE_IDENTITY` until shutdown is signaled.
+/// Retries with backoff if the `FORGE_IDENTITY` stream does not exist yet on startup.
+pub async fn run_identity_consumer(
+    jetstream: jetstream::Context,
+    cfg: IdentityConsumerConfig,
+    sync_service: Arc<dyn IdentityEventHandler>,
+    dlq_publisher: Arc<dyn DeadLetterPublisher>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut backoff = Duration::from_secs(1);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            tracing::info!("identity consumer shutting down");
+            return;
+        }
+
+        let Some(pull_consumer) =
+            bind_consumer(&jetstream, &cfg, &mut backoff, &mut shutdown_rx).await
+        else {
+            return;
+        };
+
+        tracing::info!(
+            stream = %cfg.stream_name,
+            consumer = %cfg.consumer_name,
+            max_deliver = cfg.max_deliver,
+            "subscribed to FORGE_IDENTITY JetStream events"
+        );
+
+        let Ok(mut messages) = pull_consumer.messages().await else {
+            tracing::error!("failed to open JetStream message stream");
+            if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                return;
+            }
+            continue;
+        };
+
+        if !consume_stream(
+            &mut messages,
+            &cfg,
+            sync_service.as_ref(),
+            dlq_publisher.as_ref(),
+            &mut shutdown_rx,
+        )
+        .await
+        {
+            return;
+        }
+    }
+}
+
+async fn bind_consumer(
+    jetstream: &jetstream::Context,
+    cfg: &IdentityConsumerConfig,
+    backoff: &mut Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<consumer::Consumer<consumer::pull::Config>> {
+    loop {
+        let stream = match jetstream.get_stream(&cfg.stream_name).await {
+            Ok(s) => {
+                *backoff = Duration::from_secs(1);
+                s
+            }
+            Err(err) => {
+                tracing::warn!(
+                    stream = %cfg.stream_name,
+                    error = %err,
+                    retry_in_secs = backoff.as_secs(),
+                    "waiting for FORGE_IDENTITY stream"
+                );
+                if sleep_or_shutdown(*backoff, shutdown_rx).await {
+                    return None;
+                }
+                *backoff = (*backoff * 2).min(Duration::from_secs(5));
+                continue;
+            }
+        };
+
+        let pull_cfg = pull_consumer_config(cfg);
+
+        match stream
+            .get_or_create_consumer(&cfg.consumer_name, pull_cfg)
+            .await
+        {
+            Ok(c) => return Some(c),
+            Err(err) => {
+                tracing::error!(
+                    consumer = %cfg.consumer_name,
+                    error = %err,
+                    "failed to bind durable JetStream consumer"
+                );
+                if sleep_or_shutdown(*backoff, shutdown_rx).await {
+                    return None;
+                }
+                *backoff = (*backoff * 2).min(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+async fn consume_stream(
+    messages: &mut consumer::pull::Stream,
+    cfg: &IdentityConsumerConfig,
+    sync_service: &dyn IdentityEventHandler,
+    dlq_publisher: &dyn DeadLetterPublisher,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                tracing::info!("identity consumer stopped gracefully");
+                return false;
+            }
+            maybe_msg = messages.next() => {
+                let Some(msg_result) = maybe_msg else {
+                    tracing::warn!("JetStream message stream ended; reconnecting consumer");
+                    return true;
+                };
+
+                let msg = match msg_result {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::error!(error = %err, "error receiving JetStream message");
+                        return true;
+                    }
+                };
+
+                let subject = msg.subject.to_string();
+                let incoming = IncomingMessage {
+                    subject: &subject,
+                    payload: &msg.payload,
+                    original_msg_id: extract_header(msg.headers.as_ref(), NATS_MESSAGE_ID),
+                    correlation_id: extract_header(msg.headers.as_ref(), "X-Correlation-Id"),
+                    delivery_count: msg.info().map(|info| info.delivered).unwrap_or(1),
+                };
+
+                let disposition =
+                    process_identity_message(incoming, cfg, sync_service, dlq_publisher).await;
+                apply_disposition(&msg, &subject, disposition).await;
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_header<N: async_nats::header::IntoHeaderName>(
+    headers: Option<&async_nats::HeaderMap>,
+    name: N,
+) -> Option<String> {
+    headers.and_then(|h| h.get(name)).map(ToString::to_string)
+}
+
+async fn apply_disposition(
+    msg: &jetstream::Message,
+    subject: &str,
+    disposition: MessageDisposition,
+) {
+    match disposition {
+        MessageDisposition::Ack => {
+            if let Err(err) = msg.ack().await {
+                tracing::error!(%subject, error = %err, "failed to ack JetStream message");
+            }
+        }
+        MessageDisposition::Nak(delay) => {
+            let _ = msg.ack_with(AckKind::Nak(Some(delay))).await;
+        }
+        MessageDisposition::Term => {
+            let _ = msg.ack_with(AckKind::Term).await;
+        }
+    }
+}
+
+pub(crate) fn pull_consumer_config(cfg: &IdentityConsumerConfig) -> consumer::pull::Config {
+    consumer::pull::Config {
+        durable_name: Some(cfg.consumer_name.clone()),
+        filter_subject: "forge.identity.v1.>".to_string(),
+        ack_policy: consumer::AckPolicy::Explicit,
+        deliver_policy: consumer::DeliverPolicy::All,
+        max_deliver: cfg.max_deliver,
+        ..Default::default()
+    }
+}
+
+pub(crate) async fn sleep_or_shutdown(
+    delay: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        _ = shutdown_rx.changed() => true,
+    }
+}

@@ -1,5 +1,11 @@
+pub(crate) mod mapping;
 pub mod outbox;
-pub mod uow;
+pub mod unit_of_work;
+
+#[cfg(test)]
+mod tests;
+
+pub use unit_of_work::PostgresUnitOfWork;
 
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;

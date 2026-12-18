@@ -1,0 +1,498 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::Utc;
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde::Serialize;
+use serde_json::json;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+use super::*;
+
+#[derive(Serialize)]
+struct TestClaims {
+    iss: String,
+    aud: String,
+    sub: String,
+    email: String,
+    roles: Vec<String>,
+    iat: i64,
+    exp: i64,
+}
+
+fn make_keypair() -> (EncodingKey, String) {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pub_b64 = URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
+    let enc = EncodingKey::from_ed_der(pkcs8.as_ref());
+    (enc, pub_b64)
+}
+
+fn sign_jwt(
+    enc: &EncodingKey,
+    kid: Option<&str>,
+    iss: &str,
+    aud: &str,
+    sub: &str,
+    roles: &[&str],
+    exp_offset_secs: i64,
+) -> String {
+    let now = Utc::now().timestamp();
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = kid.map(ToOwned::to_owned);
+    encode(
+        &header,
+        &TestClaims {
+            iss: iss.to_string(),
+            aud: aud.to_string(),
+            sub: sub.to_string(),
+            email: "celebrimbor@rivendell.elf".to_string(),
+            roles: roles.iter().map(|r| (*r).to_string()).collect(),
+            iat: now,
+            exp: now + exp_offset_secs,
+        },
+        enc,
+    )
+    .unwrap()
+}
+
+struct MockJwksState {
+    status: StdRwLock<StatusCode>,
+    body: StdRwLock<String>,
+    requests: AtomicUsize,
+}
+
+async fn start_mock_jwks(initial_body: String) -> (String, Arc<MockJwksState>) {
+    let state = Arc::new(MockJwksState {
+        status: StdRwLock::new(StatusCode::OK),
+        body: StdRwLock::new(initial_body),
+        requests: AtomicUsize::new(0),
+    });
+
+    async fn jwks_handler(State(s): State<Arc<MockJwksState>>) -> impl IntoResponse {
+        s.requests.fetch_add(1, Ordering::SeqCst);
+        let status = *s.status.read().unwrap();
+        let body = s.body.read().unwrap().clone();
+        (status, [("content-type", "application/json")], body)
+    }
+
+    let app = Router::new()
+        .route("/.well-known/jwks.json", get(jwks_handler))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    (format!("http://{addr}/.well-known/jwks.json"), state)
+}
+
+fn jwks_body(entries: &[(&str, &str)]) -> String {
+    let keys: Vec<_> = entries
+        .iter()
+        .map(|(kid, x)| {
+            json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "alg": "EdDSA",
+                "kid": kid,
+                "x": x,
+            })
+        })
+        .collect();
+    json!({ "keys": keys }).to_string()
+}
+
+#[tokio::test]
+async fn static_verifier_covers_valid_claims_and_rejection_paths() {
+    let (enc, pub_b64) = make_keypair();
+    let verifier = JwksTokenVerifier::from_static_keys(
+        "rivendell-forge-identity".to_string(),
+        "rivendell-forge".to_string(),
+        vec![("key-1".to_string(), pub_b64)],
+    )
+    .unwrap();
+
+    // Refresh on static verifier is a no-op.
+    verifier.refresh().await.unwrap();
+
+    // Invalid static key returns Internal error.
+    let bad_static = JwksTokenVerifier::from_static_keys(
+        "iss".to_string(),
+        "aud".to_string(),
+        vec![("bad".to_string(), "!!!not-base64!!!".to_string())],
+    );
+    assert!(matches!(bad_static, Err(DomainError::Internal(_))));
+
+    let sub = Uuid::new_v4();
+    let token = sign_jwt(
+        &enc,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub.to_string(),
+        &["steward", "master_smith", "smith", "patron", "unknown_role"],
+        900,
+    );
+    let claims = verifier.verify(&token).await.unwrap();
+    assert_eq!(claims.identity_id, sub);
+    assert_eq!(
+        claims.roles,
+        vec![Role::Steward, Role::MasterSmith, Role::Smith, Role::Patron]
+    );
+
+    // Invalid signature on static verifier (no jwks_url) returns 401 without panicking.
+    let (other_enc, _) = make_keypair();
+    let bad_sig = sign_jwt(
+        &other_enc,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub.to_string(),
+        &["smith"],
+        900,
+    );
+    assert!(matches!(
+        verifier.verify(&bad_sig).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // Malformed header
+    assert!(matches!(
+        verifier.verify("not-a-jwt").await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // Unsupported algorithm (HS256)
+    let hs256_token = encode(
+        &Header::new(Algorithm::HS256),
+        &TestClaims {
+            iss: "rivendell-forge-identity".to_string(),
+            aud: "rivendell-forge".to_string(),
+            sub: sub.to_string(),
+            email: "a@b.c".to_string(),
+            roles: vec!["smith".to_string()],
+            iat: Utc::now().timestamp(),
+            exp: Utc::now().timestamp() + 900,
+        },
+        &EncodingKey::from_secret(b"secret"),
+    )
+    .unwrap();
+    assert!(matches!(
+        verifier.verify(&hs256_token).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // Missing kid
+    let no_kid = sign_jwt(
+        &enc,
+        None,
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub.to_string(),
+        &["smith"],
+        900,
+    );
+    assert!(matches!(
+        verifier.verify(&no_kid).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // Unknown kid
+    let unknown_kid = sign_jwt(
+        &enc,
+        Some("key-999"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub.to_string(),
+        &["smith"],
+        900,
+    );
+    assert!(matches!(
+        verifier.verify(&unknown_kid).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // Expired token
+    let expired = sign_jwt(
+        &enc,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub.to_string(),
+        &["smith"],
+        -120,
+    );
+    assert!(matches!(
+        verifier.verify(&expired).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // Wrong issuer & wrong audience
+    let bad_iss = sign_jwt(
+        &enc,
+        Some("key-1"),
+        "mordor-identity",
+        "rivendell-forge",
+        &sub.to_string(),
+        &["smith"],
+        900,
+    );
+    assert!(matches!(
+        verifier.verify(&bad_iss).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // Invalid sub UUID
+    let bad_sub = sign_jwt(
+        &enc,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        "not-a-uuid",
+        &["smith"],
+        900,
+    );
+    assert!(matches!(
+        verifier.verify(&bad_sub).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // No recognized roles
+    let no_roles = sign_jwt(
+        &enc,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub.to_string(),
+        &["orc"],
+        900,
+    );
+    assert!(matches!(
+        verifier.verify(&no_roles).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+}
+
+#[tokio::test]
+async fn live_jwks_filters_entries_and_handles_http_and_json_errors() {
+    let (enc, pub_b64) = make_keypair();
+    let mixed_body = json!({
+        "keys": [
+            { "kty": "RSA", "crv": "Ed25519", "alg": "EdDSA", "kid": "rsa-1", "x": pub_b64 },
+            { "kty": "OKP", "crv": "Ed25519", "alg": "RS256", "kid": "wrong-alg", "x": pub_b64 },
+            { "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "bad-x", "x": "!!!" },
+            { "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "good-1", "x": pub_b64 }
+        ]
+    })
+    .to_string();
+
+    let (url, state) = start_mock_jwks(mixed_body).await;
+    let verifier = JwksTokenVerifier::new(
+        url,
+        "rivendell-forge-identity".to_string(),
+        "rivendell-forge".to_string(),
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+    )
+    .unwrap();
+
+    verifier.refresh().await.unwrap();
+    let token = sign_jwt(
+        &enc,
+        Some("good-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &Uuid::new_v4().to_string(),
+        &["smith"],
+        900,
+    );
+    assert!(verifier.verify(&token).await.is_ok());
+
+    // HTTP 500 -> Unavailable
+    *state.status.write().unwrap() = StatusCode::INTERNAL_SERVER_ERROR;
+    assert!(matches!(
+        verifier.refresh().await,
+        Err(DomainError::Unavailable(_))
+    ));
+
+    // Invalid JSON -> Unavailable
+    *state.status.write().unwrap() = StatusCode::OK;
+    *state.body.write().unwrap() = "not-json".to_string();
+    assert!(matches!(
+        verifier.refresh().await,
+        Err(DomainError::Unavailable(_))
+    ));
+}
+
+#[tokio::test]
+async fn live_jwks_refreshes_on_ttl_expiry_unknown_kid_and_falls_back_on_outage() {
+    let (enc1, pub1) = make_keypair();
+    let (enc2, pub2) = make_keypair();
+    let (url, state) = start_mock_jwks(jwks_body(&[("key-1", &pub1)])).await;
+
+    let verifier = JwksTokenVerifier::new(
+        url,
+        "rivendell-forge-identity".to_string(),
+        "rivendell-forge".to_string(),
+        Duration::from_millis(30),
+        Duration::from_millis(20),
+    )
+    .unwrap();
+
+    let sub = Uuid::new_v4().to_string();
+    let t1 = sign_jwt(
+        &enc1,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+    let t2 = sign_jwt(
+        &enc2,
+        Some("key-2"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+
+    // Cold cache fetches key-1 on demand.
+    assert!(verifier.verify(&t1).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 1);
+
+    // Unknown kid triggers on-demand refresh once min_refresh_interval passes.
+    *state.body.write().unwrap() = jwks_body(&[("key-1", &pub1), ("key-2", &pub2)]);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(verifier.verify(&t2).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 2);
+
+    // TTL expiry refreshes successfully when identity is healthy.
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert!(verifier.verify(&t1).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 3);
+
+    // TTL expiry falls back to cached key if identity returns 500.
+    *state.status.write().unwrap() = StatusCode::INTERNAL_SERVER_ERROR;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert!(verifier.verify(&t1).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn signature_mismatch_triggers_rate_limited_refresh_and_recovers_after_key_rotation() {
+    let (enc_old, pub_old) = make_keypair();
+    let (enc_new, pub_new) = make_keypair();
+    let (enc_forged, _) = make_keypair();
+    let (url, state) = start_mock_jwks(jwks_body(&[("key-1", &pub_old)])).await;
+
+    let verifier = JwksTokenVerifier::new(
+        url,
+        "rivendell-forge-identity".to_string(),
+        "rivendell-forge".to_string(),
+        Duration::from_secs(300),
+        Duration::from_millis(40),
+    )
+    .unwrap();
+
+    let sub = Uuid::new_v4().to_string();
+    let token_old = sign_jwt(
+        &enc_old,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+    let token_new = sign_jwt(
+        &enc_new,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["steward"],
+        900,
+    );
+    let token_forged = sign_jwt(
+        &enc_forged,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["steward"],
+        900,
+    );
+
+    // 1. Seed cache with old key-1.
+    assert!(verifier.verify(&token_old).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 1);
+
+    // 2. Rotate identity key under the SAME kid ("key-1").
+    *state.body.write().unwrap() = jwks_body(&[("key-1", &pub_new)]);
+
+    // Within min_refresh_interval -> rate-limited, returns 401 without hitting JWKS endpoint.
+    assert!(matches!(
+        verifier.verify(&token_new).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    assert_eq!(state.requests.load(Ordering::SeqCst), 1);
+
+    // 3. After min_refresh_interval, signature mismatch triggers refresh and succeeds!
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    let claims = verifier
+        .verify(&token_new)
+        .await
+        .expect("rotated key under same kid should succeed after refresh");
+    assert_eq!(claims.roles, vec![Role::Steward]);
+    assert_eq!(state.requests.load(Ordering::SeqCst), 2);
+
+    // 4. Expired token with valid signature does NOT trigger signature-mismatch refresh.
+    let expired_new = sign_jwt(
+        &enc_new,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["steward"],
+        -120,
+    );
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert!(matches!(
+        verifier.verify(&expired_new).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    assert_eq!(state.requests.load(Ordering::SeqCst), 2);
+
+    // 5. Forged token refreshes once after interval and still returns 401.
+    assert!(matches!(
+        verifier.verify(&token_forged).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    assert_eq!(state.requests.load(Ordering::SeqCst), 3);
+
+    // 6. Signature mismatch when JWKS endpoint is down returns 401 (not 503).
+    *state.status.write().unwrap() = StatusCode::SERVICE_UNAVAILABLE;
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert!(matches!(
+        verifier.verify(&token_forged).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    assert_eq!(state.requests.load(Ordering::SeqCst), 4);
+}

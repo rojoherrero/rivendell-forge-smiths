@@ -31,7 +31,7 @@ use rivendell_forge_smiths::adapter::nats::dlq::{ensure_dlq_stream, NatsDeadLett
 use rivendell_forge_smiths::adapter::nats::publisher::{ensure_smiths_stream, NatsEventPublisher};
 use rivendell_forge_smiths::adapter::postgres::connect_and_migrate;
 use rivendell_forge_smiths::adapter::postgres::outbox::{OutboxRelay, OutboxRelayConfig};
-use rivendell_forge_smiths::adapter::postgres::uow::PostgresUnitOfWork;
+use rivendell_forge_smiths::adapter::postgres::unit_of_work::PostgresUnitOfWork;
 use rivendell_forge_smiths::app::identity_sync::IdentitySyncService;
 use rivendell_forge_smiths::app::smith_service::SmithService;
 use rivendell_forge_smiths::config::Config;

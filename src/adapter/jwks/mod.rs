@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, TokenData, Validation};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -127,25 +128,7 @@ impl JwksTokenVerifier {
             .await
             .map_err(|e| DomainError::Unavailable(format!("parse jwks json: {e}")))?;
 
-        let mut parsed_keys = HashMap::new();
-        for entry in doc.keys {
-            if entry.kty != "OKP" || entry.crv != "Ed25519" {
-                continue;
-            }
-            if let Some(ref alg) = entry.alg {
-                if alg != "EdDSA" {
-                    continue;
-                }
-            }
-            match DecodingKey::from_ed_components(&entry.x) {
-                Ok(key) => {
-                    parsed_keys.insert(entry.kid, key);
-                }
-                Err(err) => {
-                    tracing::warn!(kid = %entry.kid, error = %err, "skipping invalid jwk entry");
-                }
-            }
-        }
+        let parsed_keys = parse_jwks_entries(doc.keys);
 
         let mut guard = self.cache.write().await;
         guard.keys = parsed_keys;
@@ -167,19 +150,16 @@ impl JwksTokenVerifier {
         };
 
         if let Some(key) = found {
-            if !needs_refresh {
+            if !needs_refresh || self.jwks_url.is_none() {
                 return Ok(Some(key));
             }
             // Refresh opportunistically when TTL expired; fall back to cached key if identity is briefly unreachable.
-            if self.jwks_url.is_some() {
-                if let Err(err) = self.refresh().await {
-                    tracing::warn!(error = %err, "failed to refresh expired jwks; using cached key");
-                    return Ok(Some(key));
-                }
-                let guard = self.cache.read().await;
-                return Ok(guard.keys.get(kid).cloned().or(Some(key)));
+            if let Err(err) = self.refresh().await {
+                tracing::warn!(error = %err, "failed to refresh expired jwks; using cached key");
+                return Ok(Some(key));
             }
-            return Ok(Some(key));
+            let guard = self.cache.read().await;
+            return Ok(guard.keys.get(kid).cloned().or(Some(key)));
         }
 
         // Unknown kid: perform a single rate-limited on-demand refresh.
@@ -191,6 +171,90 @@ impl JwksTokenVerifier {
 
         Ok(None)
     }
+
+    /// Attempts a single rate-limited JWKS refresh when signature verification fails
+    /// (e.g., `identity` rotated its signing key under the same `kid`).
+    /// Swallows refresh errors and returns `None` so callers return `401 Unauthorized`
+    /// rather than amplifying outages into `503` storms.
+    async fn try_refresh_after_signature_mismatch(&self, kid: &str) -> Option<DecodingKey> {
+        self.jwks_url.as_ref()?;
+
+        let can_refresh = {
+            let guard = self.cache.read().await;
+            guard
+                .last_fetched
+                .is_none_or(|t| t.elapsed() >= self.min_refresh_interval)
+        };
+        if !can_refresh {
+            return None;
+        }
+
+        if let Err(err) = self.refresh().await {
+            tracing::warn!(
+                %kid,
+                error = %err,
+                "failed to refresh jwks after signature mismatch"
+            );
+            return None;
+        }
+
+        let guard = self.cache.read().await;
+        guard.keys.get(kid).cloned()
+    }
+
+    async fn decode_with_sig_retry(
+        &self,
+        token: &str,
+        kid: &str,
+        key: &DecodingKey,
+        validation: &Validation,
+    ) -> Result<TokenData<RawJwtClaims>, DomainError> {
+        match decode::<RawJwtClaims>(token, key, validation) {
+            Ok(data) => Ok(data),
+            Err(err) if *err.kind() == ErrorKind::InvalidSignature => {
+                let Some(refreshed_key) = self.try_refresh_after_signature_mismatch(kid).await
+                else {
+                    return Err(DomainError::Unauthorized(
+                        "invalid or expired jwt".to_string(),
+                    ));
+                };
+                decode::<RawJwtClaims>(token, &refreshed_key, validation)
+                    .map_err(|_| DomainError::Unauthorized("invalid or expired jwt".to_string()))
+            }
+            Err(_) => Err(DomainError::Unauthorized(
+                "invalid or expired jwt".to_string(),
+            )),
+        }
+    }
+
+    fn build_validation(&self) -> Validation {
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.set_issuer(&[self.issuer.as_str()]);
+        validation.set_audience(&[self.audience.as_str()]);
+        validation.leeway = 30;
+        validation
+    }
+}
+
+fn parse_jwks_entries(entries: Vec<JwkEntry>) -> HashMap<String, DecodingKey> {
+    let mut parsed_keys = HashMap::new();
+    for entry in entries {
+        if entry.kty != "OKP" || entry.crv != "Ed25519" {
+            continue;
+        }
+        if entry.alg.as_deref().is_some_and(|alg| alg != "EdDSA") {
+            continue;
+        }
+        match DecodingKey::from_ed_components(&entry.x) {
+            Ok(key) => {
+                parsed_keys.insert(entry.kid, key);
+            }
+            Err(err) => {
+                tracing::warn!(kid = %entry.kid, error = %err, "skipping invalid jwk entry");
+            }
+        }
+    }
+    parsed_keys
 }
 
 fn parse_role(raw: &str) -> Option<Role> {
@@ -224,13 +288,10 @@ impl TokenVerifier for JwksTokenVerifier {
             .await?
             .ok_or_else(|| DomainError::Unauthorized("unknown signing key".to_string()))?;
 
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.set_issuer(&[self.issuer.as_str()]);
-        validation.set_audience(&[self.audience.as_str()]);
-        validation.leeway = 30;
-
-        let token_data = decode::<RawJwtClaims>(token, &key, &validation)
-            .map_err(|_| DomainError::Unauthorized("invalid or expired jwt".to_string()))?;
+        let validation = self.build_validation();
+        let token_data = self
+            .decode_with_sig_retry(token, &kid, &key, &validation)
+            .await?;
 
         let identity_id = Uuid::parse_str(&token_data.claims.sub)
             .map_err(|_| DomainError::Unauthorized("invalid jwt subject".to_string()))?;
@@ -257,90 +318,4 @@ impl TokenVerifier for JwksTokenVerifier {
 }
 
 #[cfg(test)]
-mod tests {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-    use chrono::Utc;
-    use jsonwebtoken::{encode, EncodingKey, Header};
-    use ring::rand::SystemRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    use serde::Serialize;
-
-    use super::*;
-
-    #[derive(Serialize)]
-    struct TestClaims {
-        iss: String,
-        aud: String,
-        sub: String,
-        email: String,
-        roles: Vec<String>,
-        iat: i64,
-        exp: i64,
-    }
-
-    fn make_keypair() -> (EncodingKey, String) {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pub_b64 = URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
-        let enc = EncodingKey::from_ed_der(pkcs8.as_ref());
-        (enc, pub_b64)
-    }
-
-    #[tokio::test]
-    async fn verifies_valid_ed25519_jwt_and_rejects_expired() {
-        let (enc, pub_b64) = make_keypair();
-        let verifier = JwksTokenVerifier::from_static_keys(
-            "rivendell-forge-identity".to_string(),
-            "rivendell-forge".to_string(),
-            vec![("key-1".to_string(), pub_b64)],
-        )
-        .unwrap();
-
-        let sub = Uuid::new_v4();
-        let now = Utc::now().timestamp();
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some("key-1".to_string());
-
-        let token = encode(
-            &header,
-            &TestClaims {
-                iss: "rivendell-forge-identity".to_string(),
-                aud: "rivendell-forge".to_string(),
-                sub: sub.to_string(),
-                email: "celebrimbor@rivendell.elf".to_string(),
-                roles: vec!["smith".to_string(), "master_smith".to_string()],
-                iat: now,
-                exp: now + 900,
-            },
-            &enc,
-        )
-        .unwrap();
-
-        let claims = verifier.verify(&token).await.expect("token should verify");
-        assert_eq!(claims.identity_id, sub);
-        assert_eq!(claims.roles, vec![Role::Smith, Role::MasterSmith]);
-
-        let expired_token = encode(
-            &header,
-            &TestClaims {
-                iss: "rivendell-forge-identity".to_string(),
-                aud: "rivendell-forge".to_string(),
-                sub: sub.to_string(),
-                email: "celebrimbor@rivendell.elf".to_string(),
-                roles: vec!["smith".to_string()],
-                iat: now - 3600,
-                exp: now - 120,
-            },
-            &enc,
-        )
-        .unwrap();
-
-        let err = verifier
-            .verify(&expired_token)
-            .await
-            .expect_err("expired token must fail");
-        assert!(matches!(err, DomainError::Unauthorized(_)));
-    }
-}
+mod tests;
