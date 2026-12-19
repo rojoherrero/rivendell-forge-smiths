@@ -42,3 +42,31 @@ Chronological record of completed slices, refactors, verification results, and m
 
 - Wired `make test-integration` in `Makefile` to run `cargo test -- --ignored --test-threads=1 --nocapture` via `../rivendell-forge-docs/infra/run-with-test-infra.sh` against the RAM-backed `tmpfs` test stack (`127.0.0.1:5433` Postgres + `127.0.0.1:4223` NATS JetStream).
 - Verified both integration tests (`smiths_end_to_end_postgres_nats_and_http`, `smiths_poison_pill_and_max_deliver_route_to_dlq`) pass cleanly in `0.61s` with automatic teardown.
+
+---
+
+## 2026-12-19 — Slice 5.3: Externalized YAML Configuration & `*_FILE` Secrets
+
+### Summary of Changes
+- **Baseline YAML & Container (`config/default.yaml`, `Containerfile`, `Cargo.toml`):**
+  - Added `serde_yaml_ng = "0.10"` and `url = "2"` to `Cargo.toml` / `Cargo.lock`.
+  - Created checked-in non-secret `config/default.yaml` (`server`, `database`, `nats`, `outbox`, `auth`, `logging`), baked into `/etc/forge/default.yaml` in the distroless `Containerfile`.
+- **Modular `src/config/` Package (SRP + DIP, all production files ≤ 186 LOC):**
+  - `duration.rs` (81 LOC): Zero-dep Go-style duration parser (`ms`/`s`/`m`/`h`) and Serde deserializers.
+  - `schema.rs` (186 LOC): Typed structs with `#[serde(deny_unknown_fields)]` (secret fields omitted from YAML), `LoggingConfig::tracing_filter_directive()`, and credential-redacting `Debug`/`Display`.
+  - `overlay.rs` (143 LOC): Sparse `PartialConfig` structs (`#[serde(deny_unknown_fields)]`) for safe `CONFIG_FILE` layering.
+  - `env.rs` (121 LOC): Layer-3 strict operational/secret env var overrides (standardized duration env vars `JWKS_CACHE_TTL`, `JWKS_MIN_REFRESH_INTERVAL`, `JWKS_HTTP_TIMEOUT`, `JWT_LEEWAY`, `NATS_NAK_DELAY`) and trimmed layer-4 `DATABASE_PASSWORD_FILE` reader.
+  - `validate.rs` (168 LOC): Bounds/allowlist/URL validation and percent-encoded Postgres DSN assembly via `url::Url` (`DATABASE_URL` wins over `database.*` + `DATABASE_PASSWORD[_FILE]`, preserving `database.max_connections`).
+  - `mod.rs` (155 LOC): Strict disk-only lookup (`/etc/forge/default.yaml` → `./config/default.yaml`), single-doc YAML decoding, and secret-free `load_healthcheck_port()`.
+  - Split unit tests in `src/config/tests/{mod,loader,env,validate,schema}.rs` (54 total unit tests passing).
+- **Adapter & Entrypoint Wiring:**
+  - `src/adapter/postgres/mod.rs`: Wired `database.max_connections` into `connect_and_migrate`.
+  - `src/adapter/jwks/`: Split into `cache.rs` (202 LOC, JWKS HTTP fetch & `RwLock<KeyCache>`) and `mod.rs` (197 LOC, `JwksVerifierConfig` + JWT claim verification) to wire `jwt_leeway` and `jwks_http_timeout` while keeping both files comfortably under ~205 LOC (+ custom leeway unit test).
+  - `src/main.rs`: Wired secret-free `--healthcheck`, `RUST_LOG` fallback to `logging.level`/`LOG_LEVEL`, redacted startup config log, `database.max_connections`, `JwksVerifierConfig`, all 5 `OutboxRelayConfig` fields, and `server.shutdown_timeout` bounded background-task drain.
+  - Updated `tests/integration_test.rs` (`Config::load()` with zero hardcoded fallback password) and `README.md`.
+
+### Metrics & Verification
+- **Formatting & lint:** `make fmt` (`cargo fmt --check`) and `make lint` (`cargo clippy --all-targets -- -D warnings`) clean.
+- **Unit tests & coverage (`make coverage`):** 54 unit tests green; **82.32%** whole-repo pure production line coverage (up from 80.44%; `config/{env,overlay,schema}.rs` 100%, `config/{mod,validate}.rs` ~94.3%).
+- **Integration tests (Vault-free):** `make test-integration` passed 2/2 in `0.60s` against ephemeral `infra/compose.test.yml`.
+- **Container & OpenBao smoke test:** Built static musl + distroless `localhost/rivendell-forge-smiths:local`; booted via `../rivendell-forge-docs/infra/up.sh --reset smiths` with OpenBao + `identity`; verified `--healthcheck`, `/readyz`, redacted logs, initial JWKS fetch, `forge.identity.v1.created` consumption, authenticated `GET /v1/smiths` with `identity` steward JWT, and read-only `secrets_smiths`-only mount isolation.

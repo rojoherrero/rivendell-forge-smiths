@@ -142,8 +142,8 @@ async fn cleanup_test_data(pool: &PgPool, identity_id: Uuid, event_ids: &[Uuid])
 #[tokio::test]
 #[ignore = "requires local Podman Compose Postgres + NATS"]
 async fn smiths_end_to_end_postgres_nats_and_http() {
-    let cfg = Config::from_env();
-    let pool = connect_and_migrate(&cfg.database_url)
+    let cfg = Config::load().expect("load config (set DATABASE_URL via make test-integration)");
+    let pool = connect_and_migrate(&cfg.database.url, cfg.database.max_connections)
         .await
         .expect("connect and migrate smiths schema");
 
@@ -156,24 +156,24 @@ async fn smiths_end_to_end_postgres_nats_and_http() {
         "smiths_user should be denied access to identity schema"
     );
 
-    let nats_client = async_nats::connect(&cfg.nats_url)
+    let nats_client = async_nats::connect(&cfg.nats.url)
         .await
         .expect("connect to NATS");
     let js = jetstream::new(nats_client);
 
     // Ensure both streams exist for the integration test.
     js.get_or_create_stream(stream::Config {
-        name: cfg.identity_stream_name.clone(),
+        name: cfg.nats.identity_stream_name.clone(),
         subjects: vec!["forge.identity.v1.>".to_string()],
         ..Default::default()
     })
     .await
     .expect("ensure FORGE_IDENTITY stream");
 
-    ensure_smiths_stream(&js, &cfg.smiths_stream_name)
+    ensure_smiths_stream(&js, &cfg.nats.smiths_stream_name)
         .await
         .expect("ensure FORGE_SMITHS stream");
-    ensure_dlq_stream(&js, &cfg.dlq_stream_name)
+    ensure_dlq_stream(&js, &cfg.nats.dlq_stream_name)
         .await
         .expect("ensure FORGE_DLQ stream");
 
@@ -186,8 +186,8 @@ async fn smiths_end_to_end_postgres_nats_and_http() {
 
     let verifier = Arc::new(
         JwksTokenVerifier::from_static_keys(
-            cfg.jwt_issuer.clone(),
-            cfg.jwt_audience.clone(),
+            cfg.auth.issuer.clone(),
+            cfg.auth.audience.clone(),
             vec![("int-key".to_string(), pub_b64)],
         )
         .unwrap(),
@@ -219,9 +219,9 @@ async fn smiths_end_to_end_postgres_nats_and_http() {
     let consumer_task = tokio::spawn(run_identity_consumer(
         js.clone(),
         IdentityConsumerConfig {
-            stream_name: cfg.identity_stream_name.clone(),
+            stream_name: cfg.nats.identity_stream_name.clone(),
             consumer_name: test_consumer_name.clone(),
-            max_deliver: cfg.nats_max_deliver,
+            max_deliver: cfg.nats.max_deliver,
             nak_delay: Duration::from_millis(100),
         },
         sync_service.clone(),
@@ -265,7 +265,7 @@ async fn smiths_end_to_end_postgres_nats_and_http() {
 
     // Subscribe to FORGE_SMITHS events created from now on.
     let smiths_stream = js
-        .get_stream(&cfg.smiths_stream_name)
+        .get_stream(&cfg.nats.smiths_stream_name)
         .await
         .expect("get FORGE_SMITHS stream");
     let observer = smiths_stream
@@ -516,7 +516,7 @@ async fn smiths_end_to_end_postgres_nats_and_http() {
     let _ = shutdown_tx.send(true);
     let _ = consumer_task.await;
     let _ = relay_task.await;
-    if let Ok(id_stream) = js.get_stream(&cfg.identity_stream_name).await {
+    if let Ok(id_stream) = js.get_stream(&cfg.nats.identity_stream_name).await {
         let _ = id_stream.delete_consumer(&test_consumer_name).await;
     }
     cleanup_test_data(&pool, smith_id, &[ev_created, ev_deactivated]).await;
@@ -536,29 +536,29 @@ impl UnitOfWork for AlwaysFailingUoW {
 #[tokio::test]
 #[ignore = "requires local Podman Compose Postgres + NATS"]
 async fn smiths_poison_pill_and_max_deliver_route_to_dlq() {
-    let cfg = Config::from_env();
-    let pool = connect_and_migrate(&cfg.database_url)
+    let cfg = Config::load().expect("load config (set DATABASE_URL via make test-integration)");
+    let pool = connect_and_migrate(&cfg.database.url, cfg.database.max_connections)
         .await
         .expect("connect and migrate smiths schema");
 
-    let nats_client = async_nats::connect(&cfg.nats_url)
+    let nats_client = async_nats::connect(&cfg.nats.url)
         .await
         .expect("connect to NATS");
     let js = jetstream::new(nats_client);
 
     js.get_or_create_stream(stream::Config {
-        name: cfg.identity_stream_name.clone(),
+        name: cfg.nats.identity_stream_name.clone(),
         subjects: vec!["forge.identity.v1.>".to_string()],
         ..Default::default()
     })
     .await
     .expect("ensure FORGE_IDENTITY stream");
-    ensure_dlq_stream(&js, &cfg.dlq_stream_name)
+    ensure_dlq_stream(&js, &cfg.nats.dlq_stream_name)
         .await
         .expect("ensure FORGE_DLQ stream");
 
     let dlq_stream = js
-        .get_stream(&cfg.dlq_stream_name)
+        .get_stream(&cfg.nats.dlq_stream_name)
         .await
         .expect("get FORGE_DLQ stream");
     let dlq_observer = dlq_stream
@@ -581,7 +581,7 @@ async fn smiths_poison_pill_and_max_deliver_route_to_dlq() {
     let consumer_a = tokio::spawn(run_identity_consumer(
         js.clone(),
         IdentityConsumerConfig {
-            stream_name: cfg.identity_stream_name.clone(),
+            stream_name: cfg.nats.identity_stream_name.clone(),
             consumer_name: poison_consumer.clone(),
             max_deliver: 3,
             nak_delay: Duration::from_millis(100),
@@ -662,7 +662,7 @@ async fn smiths_poison_pill_and_max_deliver_route_to_dlq() {
 
     let _ = shutdown_tx_a.send(true);
     let _ = consumer_a.await;
-    if let Ok(id_stream) = js.get_stream(&cfg.identity_stream_name).await {
+    if let Ok(id_stream) = js.get_stream(&cfg.nats.identity_stream_name).await {
         let _ = id_stream.delete_consumer(&poison_consumer).await;
     }
 
@@ -673,7 +673,7 @@ async fn smiths_poison_pill_and_max_deliver_route_to_dlq() {
     let consumer_b = tokio::spawn(run_identity_consumer(
         js.clone(),
         IdentityConsumerConfig {
-            stream_name: cfg.identity_stream_name.clone(),
+            stream_name: cfg.nats.identity_stream_name.clone(),
             consumer_name: retry_consumer.clone(),
             max_deliver: 2,
             nak_delay: Duration::from_millis(100),
@@ -736,7 +736,7 @@ async fn smiths_poison_pill_and_max_deliver_route_to_dlq() {
 
     let _ = shutdown_tx_b.send(true);
     let _ = consumer_b.await;
-    if let Ok(id_stream) = js.get_stream(&cfg.identity_stream_name).await {
+    if let Ok(id_stream) = js.get_stream(&cfg.nats.identity_stream_name).await {
         let _ = id_stream.delete_consumer(&retry_consumer).await;
     }
     cleanup_test_data(&pool, valid_smith_id, &[valid_ev_id]).await;

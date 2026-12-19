@@ -10,9 +10,12 @@ pub use unit_of_work::PostgresUnitOfWork;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
-pub async fn connect_and_migrate(database_url: &str) -> Result<PgPool, sqlx::Error> {
+pub async fn connect_and_migrate(
+    database_url: &str,
+    max_connections: u32,
+) -> Result<PgPool, sqlx::Error> {
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(max_connections.max(1))
         .connect(database_url)
         .await?;
 

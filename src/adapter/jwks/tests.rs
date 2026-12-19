@@ -496,3 +496,48 @@ async fn signature_mismatch_triggers_rate_limited_refresh_and_recovers_after_key
     ));
     assert_eq!(state.requests.load(Ordering::SeqCst), 4);
 }
+
+#[tokio::test]
+async fn from_config_applies_custom_jwt_leeway_and_timeout() {
+    let (enc, pub_b64) = make_keypair();
+    let (url, _state) = start_mock_jwks(jwks_body(&[("key-1", &pub_b64)])).await;
+
+    let strict_verifier = JwksTokenVerifier::from_config(super::JwksVerifierConfig {
+        jwks_url: url.clone(),
+        issuer: "rivendell-forge-identity".to_string(),
+        audience: "rivendell-forge".to_string(),
+        cache_ttl: Duration::from_secs(300),
+        min_refresh_interval: Duration::from_secs(10),
+        http_timeout: Duration::from_secs(2),
+        jwt_leeway: Duration::from_secs(1),
+    })
+    .unwrap();
+
+    let lenient_verifier = JwksTokenVerifier::from_config(super::JwksVerifierConfig {
+        jwks_url: url,
+        issuer: "rivendell-forge-identity".to_string(),
+        audience: "rivendell-forge".to_string(),
+        cache_ttl: Duration::from_secs(300),
+        min_refresh_interval: Duration::from_secs(10),
+        http_timeout: Duration::from_secs(2),
+        jwt_leeway: Duration::from_secs(60),
+    })
+    .unwrap();
+
+    // Token expired 15s ago: rejected with 1s leeway, accepted with 60s leeway.
+    let sub = Uuid::new_v4().to_string();
+    let recently_expired = sign_jwt(
+        &enc,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        -15,
+    );
+    assert!(matches!(
+        strict_verifier.verify(&recently_expired).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    assert!(lenient_verifier.verify(&recently_expired).await.is_ok());
+}

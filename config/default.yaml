@@ -1,0 +1,44 @@
+# Default non-secret configuration for rivendell-forge-smiths (ADR 0011).
+# Baked into /etc/forge/default.yaml in the container image.
+# Never place secrets (DB passwords) here.
+
+server:
+  port: 8082
+  shutdown_timeout: 10s
+
+database:
+  host: localhost
+  port: 5432
+  name: rivendell_forge
+  user: smiths_user
+  ssl_mode: disable
+  max_connections: 10
+
+nats:
+  url: nats://localhost:4222
+  identity_stream_name: FORGE_IDENTITY
+  smiths_stream_name: FORGE_SMITHS
+  dlq_stream_name: FORGE_DLQ
+  consumer_name: smiths-identity-sync
+  max_deliver: 5
+  nak_delay: 2s
+
+outbox:
+  poll_interval: 250ms
+  batch_size: 50
+  publish_timeout: 5s
+  base_backoff: 1s
+  max_backoff: 30s
+
+auth:
+  jwks_url: http://localhost:8081/.well-known/jwks.json
+  issuer: rivendell-forge-identity
+  audience: rivendell-forge
+  jwks_cache_ttl: 5m
+  jwks_min_refresh_interval: 10s
+  jwks_http_timeout: 5s
+  jwt_leeway: 30s
+
+logging:
+  dir: ""
+  level: info

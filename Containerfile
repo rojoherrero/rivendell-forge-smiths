@@ -26,6 +26,7 @@ RUN touch src/main.rs src/lib.rs && \
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out-smiths /smiths
+COPY config/default.yaml /etc/forge/default.yaml
 
 EXPOSE 8082
 USER nonroot:nonroot

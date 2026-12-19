@@ -32,14 +32,12 @@ flowchart LR
 
 ## Quick Start (Local)
 
-1. Boot the full stack (Postgres, NATS, `identity`, and `smiths`) from `../rivendell-forge-docs/infra/`:
+1. Boot the full stack (OpenBao, Postgres, NATS, `identity`, and `smiths`) from `../rivendell-forge-docs/infra/`:
    ```bash
    cd ../rivendell-forge-docs/infra
-   podman-compose down
-   podman volume rm rivendell-forge_postgres_data rivendell-forge_nats_data 2>/dev/null || true
-   podman-compose up -d --build
+   ./up.sh --reset
    ```
-   *(Or start just `postgres nats` and run `cargo run` natively on `:8082`.)*
+   *(Or run natively on `:8082` with defaults from `config/default.yaml` and a DB password per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0011-config-and-secrets-vault.md): `DATABASE_PASSWORD=<smiths_db_password> cargo run`.)*
 2. Run manual end-to-end tests using the native **Bruno** collection in `../rivendell-forge-docs/bruno/smiths-v1/` (see the full [Bruno guide](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/bruno/README.md)).
 
 ## Quality Gates & Commands
