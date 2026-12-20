@@ -16,6 +16,7 @@ pub(crate) struct PartialConfig {
     pub outbox: Option<PartialOutboxConfig>,
     pub auth: Option<PartialAuthConfig>,
     pub logging: Option<PartialLoggingConfig>,
+    pub observability: Option<PartialObservabilityConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -87,6 +88,15 @@ pub(crate) struct PartialLoggingConfig {
     pub level: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PartialObservabilityConfig {
+    pub service_name: Option<String>,
+    pub otlp_endpoint: Option<String>,
+    pub sampler: Option<String>,
+    pub sampler_arg: Option<f64>,
+}
+
 fn apply_opt<T>(dst: &mut T, src: Option<T>) {
     if let Some(value) = src {
         *dst = value;
@@ -138,6 +148,12 @@ impl PartialConfig {
         if let Some(l) = self.logging {
             apply_opt(&mut cfg.logging.dir, l.dir);
             apply_opt(&mut cfg.logging.level, l.level);
+        }
+        if let Some(obs) = self.observability {
+            apply_opt(&mut cfg.observability.service_name, obs.service_name);
+            apply_opt(&mut cfg.observability.otlp_endpoint, obs.otlp_endpoint);
+            apply_opt(&mut cfg.observability.sampler, obs.sampler);
+            apply_opt(&mut cfg.observability.sampler_arg, obs.sampler_arg);
         }
     }
 }

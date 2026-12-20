@@ -3,7 +3,9 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use url::Url;
 
-use super::schema::{AuthConfig, Config, DatabaseConfig, NatsConfig, OutboxConfig, ServerConfig};
+use super::schema::{
+    AuthConfig, Config, DatabaseConfig, NatsConfig, ObservabilityConfig, OutboxConfig, ServerConfig,
+};
 
 const VALID_SSL_MODES: &[&str] = &[
     "disable",
@@ -14,6 +16,15 @@ const VALID_SSL_MODES: &[&str] = &[
     "verify-full",
 ];
 
+const VALID_SAMPLERS: &[&str] = &[
+    "always_on",
+    "always_off",
+    "traceidratio",
+    "parentbased_always_on",
+    "parentbased_always_off",
+    "parentbased_traceidratio",
+];
+
 pub(crate) fn finalize_and_validate(cfg: &mut Config) -> anyhow::Result<()> {
     validate_server(&cfg.server)?;
     finalize_and_validate_database(&mut cfg.database)?;
@@ -21,6 +32,7 @@ pub(crate) fn finalize_and_validate(cfg: &mut Config) -> anyhow::Result<()> {
     validate_outbox(&cfg.outbox)?;
     validate_auth(&cfg.auth)?;
     cfg.logging.tracing_filter_directive()?;
+    finalize_and_validate_observability(&mut cfg.observability)?;
     Ok(())
 }
 
@@ -164,5 +176,38 @@ fn validate_auth(a: &AuthConfig) -> anyhow::Result<()> {
     )?;
     validate_positive_duration("auth.jwks_http_timeout", a.jwks_http_timeout)?;
     validate_positive_duration("auth.jwt_leeway", a.jwt_leeway)?;
+    Ok(())
+}
+
+fn finalize_and_validate_observability(o: &mut ObservabilityConfig) -> anyhow::Result<()> {
+    o.service_name = o.service_name.trim().to_string();
+    o.otlp_endpoint = o.otlp_endpoint.trim().to_string();
+    o.sampler = o.sampler.trim().to_ascii_lowercase();
+
+    validate_non_empty("observability.service_name", &o.service_name)?;
+
+    if !o.otlp_endpoint.is_empty() {
+        let parsed = Url::parse(&o.otlp_endpoint).context("invalid observability.otlp_endpoint")?;
+        if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none()
+        {
+            bail!("observability.otlp_endpoint must be a valid http:// or https:// URL");
+        }
+    }
+
+    if !VALID_SAMPLERS.contains(&o.sampler.as_str()) {
+        bail!(
+            "invalid observability.sampler {:?} (expected one of: {})",
+            o.sampler,
+            VALID_SAMPLERS.join(", ")
+        );
+    }
+
+    if !o.sampler_arg.is_finite() || !(0.0..=1.0).contains(&o.sampler_arg) {
+        bail!(
+            "observability.sampler_arg must be between 0.0 and 1.0, got {}",
+            o.sampler_arg
+        );
+    }
+
     Ok(())
 }

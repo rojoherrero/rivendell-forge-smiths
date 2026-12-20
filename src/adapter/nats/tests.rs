@@ -378,3 +378,61 @@ fn builds_dlq_and_publish_headers_correctly() {
     assert_eq!(smiths_cfg.name, "FORGE_SMITHS");
     assert_eq!(smiths_cfg.subjects, vec!["forge.smiths.v1.>".to_string()]);
 }
+
+#[test]
+fn build_publish_headers_injects_w3c_headers_when_span_active_and_omits_otherwise() {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Registry;
+
+    use crate::observability::extract_trace_context;
+
+    crate::observability::tests::init_test_tracing();
+    let event_id = Uuid::new_v4();
+
+    // Without active OTel span -> no traceparent / tracestate headers
+    let noop_headers = build_publish_headers("forge.smiths.v1.onboarded", event_id, "corr-noop");
+    assert!(noop_headers.get("traceparent").is_none());
+    assert!(noop_headers.get("tracestate").is_none());
+    assert_eq!(
+        noop_headers.get(NATS_MESSAGE_ID).unwrap().as_str(),
+        event_id.to_string()
+    );
+
+    // With active OTel span -> lowercase traceparent & tracestate injected alongside Nats-Msg-Id
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter)
+        .build();
+    let tracer = provider.tracer("nats-pub-test");
+    let sub = Registry::default().with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+    let trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let parent_span_hex = "00f067aa0ba902b7";
+    let parent_cx = extract_trace_context(
+        &format!("00-{trace_hex}-{parent_span_hex}-01"),
+        "vendor=value",
+    );
+
+    tracing::subscriber::with_default(sub, || {
+        let span = tracing::info_span!("nats.publish");
+        let _ = span.set_parent(parent_cx);
+        let _entered = span.enter();
+
+        let headers = build_publish_headers("forge.smiths.v1.onboarded", event_id, "corr-traced");
+        assert_eq!(
+            headers.get(NATS_MESSAGE_ID).unwrap().as_str(),
+            event_id.to_string()
+        );
+        let tp = headers
+            .get("traceparent")
+            .expect("expected lowercase traceparent")
+            .as_str();
+        assert!(tp.starts_with(&format!("00-{trace_hex}-")));
+        assert_eq!(headers.get("tracestate").unwrap().as_str(), "vendor=value");
+    });
+
+    let _ = provider.shutdown();
+}

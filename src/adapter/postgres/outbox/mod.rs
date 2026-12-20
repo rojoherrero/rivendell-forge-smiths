@@ -21,6 +21,8 @@ pub struct OutboxRecord {
     pub subject: String,
     pub correlation_id: String,
     pub payload: Vec<u8>,
+    pub traceparent: String,
+    pub tracestate: String,
     pub attempts: i32,
 }
 

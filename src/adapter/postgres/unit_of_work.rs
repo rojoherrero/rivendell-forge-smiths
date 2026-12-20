@@ -14,6 +14,34 @@ use crate::domain::errors::DomainError;
 use crate::domain::events::OutboundSmithEvent;
 use crate::domain::model::{ListSmithsFilter, Smith, SmithPage, Specialty};
 use crate::domain::ports::{SmithTx, UnitOfWork};
+use crate::observability::capture_current_trace_context;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboxInsertParams {
+    pub event_id: Uuid,
+    pub subject: &'static str,
+    pub correlation_id: String,
+    pub payload: Vec<u8>,
+    pub traceparent: String,
+    pub tracestate: String,
+    pub occurred_at: DateTime<Utc>,
+}
+
+pub(crate) fn build_outbox_insert_params(event: &OutboundSmithEvent) -> OutboxInsertParams {
+    let subject = event.subject();
+    let ctx = event.ctx();
+    let payload = encode_smith_event(event);
+    let trace = capture_current_trace_context();
+    OutboxInsertParams {
+        event_id: ctx.event_id,
+        subject,
+        correlation_id: ctx.correlation_id.clone(),
+        payload,
+        traceparent: trace.traceparent,
+        tracestate: trace.tracestate,
+        occurred_at: ctx.occurred_at,
+    }
+}
 
 pub struct PostgresUnitOfWork {
     pool: PgPool,
@@ -228,24 +256,27 @@ impl SmithTx for PostgresTx {
     }
 
     async fn enqueue_event(&mut self, event: OutboundSmithEvent) -> Result<(), DomainError> {
-        let subject = event.subject();
-        let ctx = event.ctx();
-        let payload = encode_smith_event(&event);
+        let params = build_outbox_insert_params(&event);
 
         sqlx::query(
             "INSERT INTO outbox_events (
-                event_id, subject, correlation_id, payload, created_at, next_attempt_at
+                event_id, subject, correlation_id, payload, traceparent, tracestate,
+                created_at, next_attempt_at
              )
-             VALUES ($1, $2, $3, $4, $5, $5)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
         )
-        .bind(ctx.event_id)
-        .bind(subject)
-        .bind(&ctx.correlation_id)
-        .bind(&payload)
-        .bind(ctx.occurred_at)
+        .bind(params.event_id)
+        .bind(params.subject)
+        .bind(&params.correlation_id)
+        .bind(&params.payload)
+        .bind(&params.traceparent)
+        .bind(&params.tracestate)
+        .bind(params.occurred_at)
         .execute(&mut *self.tx)
         .await
-        .map_err(|e| DomainError::Internal(format!("enqueue outbox event {subject}: {e}")))?;
+        .map_err(|e| {
+            DomainError::Internal(format!("enqueue outbox event {}: {e}", params.subject))
+        })?;
 
         self.enqueued = true;
         Ok(())

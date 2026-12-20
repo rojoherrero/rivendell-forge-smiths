@@ -18,6 +18,11 @@ chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 http = "1"
 jsonwebtoken = { version = "9", default-features = false }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "logs"] }
+opentelemetry-appender-tracing = { version = "0.33", default-features = false }
+opentelemetry-http = { version = "0.33", default-features = false }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "logs", "http-proto"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "rt-tokio"] }
 prost = "0.13"
 prost-types = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -28,8 +33,9 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "request-id", "util"] }
+tower-http = { version = "0.6", features = ["request-id", "util"] }
 tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
@@ -37,6 +43,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 [dev-dependencies]
 base64 = "0.22"
 http-body-util = "0.1"
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
 ring = "0.17"
 
 [profile.release]

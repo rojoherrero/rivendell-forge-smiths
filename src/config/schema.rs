@@ -19,6 +19,7 @@ pub struct Config {
     pub outbox: OutboxConfig,
     pub auth: AuthConfig,
     pub logging: LoggingConfig,
+    pub observability: ObservabilityConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -97,6 +98,27 @@ pub struct LoggingConfig {
     pub level: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservabilityConfig {
+    pub service_name: String,
+    pub otlp_endpoint: String,
+    pub sampler: String,
+    pub sampler_arg: f64,
+}
+
+impl ObservabilityConfig {
+    /// Returns the non-empty OTLP base endpoint when tracing export is enabled.
+    pub fn otlp_endpoint(&self) -> Option<&str> {
+        let trimmed = self.otlp_endpoint.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+}
+
 impl LoggingConfig {
     /// Returns the non-empty log directory if configured.
     pub fn log_dir(&self) -> Option<&str> {
@@ -157,15 +179,17 @@ impl fmt::Debug for Config {
             .field("outbox", &self.outbox)
             .field("auth", &self.auth)
             .field("logging", &self.logging)
+            .field("observability", &self.observability)
             .finish()
     }
 }
 
 impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let otlp_display = self.observability.otlp_endpoint().unwrap_or("disabled");
         write!(
             f,
-            "Config{{server.port={} shutdown={:?} db={}:{}/{}?sslmode={}(max_conns={},url={}) nats={}({}/{}/{}) auth.jwks={} log={}({})}}",
+            "Config{{server.port={} shutdown={:?} db={}:{}/{}?sslmode={}(max_conns={},url={}) nats={}({}/{}/{}) auth.jwks={} log={}({}) otel={{service={} endpoint={} sampler={}({})}}}}",
             self.server.port,
             self.server.shutdown_timeout,
             self.database.host,
@@ -181,6 +205,10 @@ impl fmt::Display for Config {
             self.auth.jwks_url,
             self.logging.level,
             self.logging.dir,
+            self.observability.service_name,
+            otlp_display,
+            self.observability.sampler,
+            self.observability.sampler_arg,
         )
     }
 }

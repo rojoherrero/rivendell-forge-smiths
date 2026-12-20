@@ -684,3 +684,138 @@ async fn regular_smith_patch_returns_403_and_all_domain_errors_map_correctly() {
         assert_eq!(body["request_id"], "req-err-1");
     }
 }
+
+#[tokio::test]
+async fn http_tracing_middleware_extracts_w3c_context_skips_probes_and_marks_5xx() {
+    use opentelemetry::trace::{SpanKind, Status, TracerProvider as _};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Registry;
+
+    crate::observability::tests::init_test_tracing();
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let tracer = provider.tracer("http-mw-test");
+    let subscriber = Registry::default().with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+    let smith_id = Uuid::new_v4();
+    let uow = Arc::new(InMemoryUnitOfWork::default());
+    uow.seed(sample_smith(smith_id, true));
+    let app = build_test_app(
+        uow,
+        Claims {
+            identity_id: smith_id,
+            email: "celebrimbor@rivendell.elf".to_string(),
+            roles: vec![Role::Smith],
+        },
+    );
+
+    let trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let parent_span_hex = "00f067aa0ba902b7";
+    let traceparent = format!("00-{trace_hex}-{parent_span_hex}-01");
+
+    async {
+        // 1. /healthz and /readyz must NOT create spans
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("traceparent", &traceparent)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .header("traceparent", &traceparent)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 2. /v1/smiths/me creates SERVER span linked to incoming W3C parent
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/smiths/me")
+                    .header("authorization", "Bearer valid")
+                    .header("x-request-id", "req-otel-200")
+                    .header("traceparent", &traceparent)
+                    .header("tracestate", "forge=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 3. 5xx marks span status as ERROR
+        let err_app = build_router(AppState {
+            smith_service: Arc::new(StubSmithUseCases::failing(DomainError::Internal(
+                "boom".to_string(),
+            ))),
+            token_verifier: Arc::new(StaticVerifier(Claims {
+                identity_id: smith_id,
+                email: "e@r.elf".to_string(),
+                roles: vec![Role::Steward],
+            })),
+            readiness: Arc::new(ConfigurableReadiness(None)),
+        });
+        let res = err_app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/smiths/{smith_id}"))
+                    .header("authorization", "Bearer valid")
+                    .header("x-request-id", "req-otel-500")
+                    .header("traceparent", &traceparent)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 2, "probes must be excluded from spans");
+
+    let ok_span = &spans[0];
+    assert_eq!(ok_span.name.as_ref(), "GET /v1/smiths/me");
+    assert_eq!(ok_span.span_kind, SpanKind::Server);
+    assert_eq!(ok_span.span_context.trace_id().to_string(), trace_hex);
+    assert_eq!(ok_span.parent_span_id.to_string(), parent_span_hex);
+    assert!(matches!(ok_span.status, Status::Unset));
+    let has_attr = |span: &opentelemetry_sdk::trace::SpanData, key: &str, expected: &str| {
+        span.attributes
+            .iter()
+            .any(|kv| kv.key.as_str() == key && kv.value.as_str() == expected)
+    };
+    assert!(has_attr(ok_span, "http.request.method", "GET"));
+    assert!(has_attr(ok_span, "url.path", "/v1/smiths/me"));
+    assert!(has_attr(ok_span, "http.response.status_code", "200"));
+    assert!(has_attr(ok_span, "forge.request_id", "req-otel-200"));
+
+    let err_span = &spans[1];
+    assert_eq!(err_span.span_kind, SpanKind::Server);
+    assert_eq!(err_span.span_context.trace_id().to_string(), trace_hex);
+    assert!(has_attr(err_span, "http.response.status_code", "500"));
+    assert!(has_attr(err_span, "forge.request_id", "req-otel-500"));
+    assert!(matches!(err_span.status, Status::Error { .. }));
+
+    let _ = provider.shutdown();
+}

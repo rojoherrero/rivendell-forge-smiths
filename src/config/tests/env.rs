@@ -53,6 +53,10 @@ logging:
         ("JWT_LEEWAY", "45s"),
         ("LOG_DIR", "/env/logs"),
         ("LOG_LEVEL", "debug"),
+        ("OTEL_SERVICE_NAME", "custom-smiths"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://jaeger:4318"),
+        ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
+        ("OTEL_TRACES_SAMPLER_ARG", "0.25"),
     ]);
 
     let cfg = with_mem_options(&["/etc/forge/default.yaml"], env, files, |opts| {
@@ -88,6 +92,14 @@ logging:
 
     assert_eq!(cfg.logging.log_dir(), Some("/env/logs"));
     assert_eq!(cfg.logging.level, "debug");
+
+    assert_eq!(cfg.observability.service_name, "custom-smiths");
+    assert_eq!(
+        cfg.observability.otlp_endpoint(),
+        Some("http://jaeger:4318")
+    );
+    assert_eq!(cfg.observability.sampler, "parentbased_traceidratio");
+    assert!((cfg.observability.sampler_arg - 0.25).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -160,6 +172,13 @@ fn env_and_secret_file_parse_errors() {
         (
             HashMap::from([("JWT_LEEWAY", "bad"), ("DATABASE_PASSWORD", "s")]),
             "invalid JWT_LEEWAY",
+        ),
+        (
+            HashMap::from([
+                ("OTEL_TRACES_SAMPLER_ARG", "not-a-float"),
+                ("DATABASE_PASSWORD", "s"),
+            ]),
+            "invalid OTEL_TRACES_SAMPLER_ARG",
         ),
         (
             HashMap::from([("DATABASE_PASSWORD_FILE", "/secrets/missing")]),

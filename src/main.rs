@@ -7,7 +7,6 @@ use async_nats::connection::State as NatsState;
 use async_trait::async_trait;
 use sqlx::PgPool;
 use tokio::sync::{watch, Notify};
-use tracing_subscriber::EnvFilter;
 
 use rivendell_forge_smiths::adapter::http::router::{build_router, AppState};
 use rivendell_forge_smiths::adapter::jwks::{JwksTokenVerifier, JwksVerifierConfig};
@@ -24,7 +23,7 @@ use rivendell_forge_smiths::app::smith_service::SmithService;
 use rivendell_forge_smiths::config::{load_healthcheck_port, Config};
 use rivendell_forge_smiths::domain::errors::DomainError;
 use rivendell_forge_smiths::domain::ports::ReadinessChecker;
-use rivendell_forge_smiths::logging::{DailyFileWriter, StdoutAndDailyFile};
+use rivendell_forge_smiths::observability::init_tracing;
 
 struct DepsReadinessChecker {
     pool: PgPool,
@@ -84,25 +83,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let cfg = Config::load().context("load configuration")?;
-
-    let default_directive = cfg.logging.tracing_filter_directive()?;
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_directive));
-
-    if let Some(log_dir) = cfg.logging.log_dir() {
-        let daily_writer = DailyFileWriter::new(log_dir, "smiths")
-            .with_context(|| format!("initialize daily file logger in {log_dir}"))?;
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_writer(StdoutAndDailyFile::new(daily_writer))
-            .json()
-            .init();
-    } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .json()
-            .init();
-    }
+    let tracer_guard = init_tracing(&cfg.observability, &cfg.logging)
+        .context("initialize tracing and observability")?;
 
     tracing::info!(config = %cfg, "configuration loaded");
 
@@ -226,6 +208,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tracing::info!("smiths service shut down cleanly");
+    tracer_guard.shutdown().await;
     Ok(())
 }
 

@@ -89,7 +89,7 @@ impl OutboxStore for PostgresOutboxStore {
             .map_err(|e| DomainError::Internal(format!("begin outbox relay tx: {e}")))?;
 
         let records: Vec<OutboxRecord> = sqlx::query_as(
-            "SELECT id, event_id, subject, correlation_id, payload, attempts
+            "SELECT id, event_id, subject, correlation_id, payload, traceparent, tracestate, attempts
              FROM outbox_events
              WHERE published_at IS NULL
                AND next_attempt_at <= $1

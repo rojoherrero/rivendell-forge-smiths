@@ -70,3 +70,27 @@ Chronological record of completed slices, refactors, verification results, and m
 - **Unit tests & coverage (`make coverage`):** 54 unit tests green; **82.32%** whole-repo pure production line coverage (up from 80.44%; `config/{env,overlay,schema}.rs` 100%, `config/{mod,validate}.rs` ~94.3%).
 - **Integration tests (Vault-free):** `make test-integration` passed 2/2 in `0.60s` against ephemeral `infra/compose.test.yml`.
 - **Container & OpenBao smoke test:** Built static musl + distroless `localhost/rivendell-forge-smiths:local`; booted via `../rivendell-forge-docs/infra/up.sh --reset smiths` with OpenBao + `identity`; verified `--healthcheck`, `/readyz`, redacted logs, initial JWKS fetch, `forge.identity.v1.created` consumption, authenticated `GET /v1/smiths` with `identity` steward JWT, and read-only `secrets_smiths`-only mount isolation.
+
+---
+
+## 2026-12-20 — Slice 6.3: OpenTelemetry Distributed Tracing & OTLP Structured Logs
+
+### Summary of Changes
+- **Configuration (`config/default.yaml`, `src/config/`):**
+  - Added `observability:` block (`service_name: rivendell-forge-smiths`, `otlp_endpoint: ""`, `sampler: parentbased_always_on`, `sampler_arg: 1.0`) across `config/default.yaml`, `schema.rs`, `overlay.rs`, `env.rs` (`OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`), `validate.rs`, and `src/config/tests/`.
+- **Observability Module (`src/observability/`, `Cargo.toml`):**
+  - Added `opentelemetry 0.33`, `opentelemetry_sdk 0.33`, `opentelemetry-otlp 0.33` (`http-proto`, `default-features = false`), `opentelemetry-http 0.33`, `opentelemetry-appender-tracing 0.33`, and `tracing-opentelemetry 0.34`. Implemented `opentelemetry_http::HttpClient` over existing pure-Rust `reqwest 0.12` (`rustls-tls` + `ring`) — zero OpenSSL, zero `aws-lc-sys`, zero `tonic` in the static `musl` dependency graph.
+  - Added `tracer.rs` (299 LOC: sampler factory, `/v1/traces` normalization, silent no-op when disabled, `TracerGuard` graceful shutdown), `otlp_logs.rs` (104 LOC: `/v1/logs` OTLP/HTTP Protobuf exporter + `OpenTelemetryTracingBridge` with active span context attachment and internal-target recursion filter), `propagation.rs` (179 LOC: W3C carriers for outbox, `http::HeaderMap`, and `async_nats::HeaderMap`), `log_format.rs` (69 LOC: `OtelJsonFormat` adding top-level `trace_id`/`span_id` on active spans), and `tests.rs`.
+- **Adapter Instrumentation & Wiring (Zero OTel Imports in `src/domain/` or `src/app/`):**
+  - `src/adapter/http/{tracing_mw.rs,mod.rs,router.rs}`: Axum middleware extracting W3C headers, excluding `/healthz` & `/readyz`, recording HTTP attributes + `forge.request_id` + `5xx` error status.
+  - `src/adapter/jwks/cache.rs`: Outbound JWKS `CLIENT` span + W3C `traceparent`/`tracestate` header injection.
+  - `migrations/0003_outbox_trace_context.sql`, `src/adapter/postgres/{unit_of_work.rs,outbox/{mod,store,relay}.rs}`: Captured `traceparent`/`tracestate` on outbox enqueue and emitted `PRODUCER` spans (`<subject> publish`) in the relay.
+  - `src/adapter/nats/{publisher.rs,consumer/{mod,processor}.rs}`: Injected lowercase W3C headers on publish alongside `Nats-Msg-Id`; extracted incoming headers (case-insensitive) and wrapped consumer processing in `child-of` `CONSUMER` spans (`<subject> process`).
+  - `src/main.rs`: Wired `init_tracing` and bounded `tracer_guard.shutdown().await`.
+
+### Metrics & Verification
+- **Formatting, lint & unit tests:** `make fmt` clean; `make lint` (`clippy --all-targets -- -D warnings`) clean (0 warnings); `make test` **69/69** unit tests green.
+- **Line coverage (`make coverage`):** **81.04%** pure production lines (`3668/4526` lines; 77.58% regions; 76.45% functions).
+- **Max modified/new non-test file:** **299 LOC** (`src/observability/tracer.rs`, ≤ 350 LOC; zero OTel imports in `src/domain/` or `src/app/`; verified zero OpenSSL/`aws-lc`/`tonic` via `cargo tree`).
+- **Integration (Vault-free & LGTM-free):** `make test-integration` passed **2/2** in `0.64s` against ephemeral `infra/compose.test.yml`.
+- **Full-stack E2E (`infra/up.sh --observability` & default no-op):** Verified unified Tempo trace (`rivendell-forge-gateway` → `rivendell-forge-identity` → `rivendell-forge-smiths` `forge.identity.v1.created process` + `forge.smiths.v1.onboarded publish`), correlated Loki OTLP logs, matching `trace_id`/`span_id` in `infra/logs/smiths-2026-12-20.log`, `lgtm_data` persistence across restarts, and zero OTLP errors in default no-op mode.

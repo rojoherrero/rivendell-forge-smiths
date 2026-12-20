@@ -16,6 +16,7 @@ use crate::adapter::nats::dlq::DeadLetterPublisher;
 use crate::app::identity_sync::IdentitySyncService;
 use crate::domain::errors::DomainError;
 use crate::domain::events::InboundIdentityEvent;
+use crate::observability::propagation::{TRACEPARENT_HEADER, TRACESTATE_HEADER};
 
 pub use processor::{process_identity_message, IncomingMessage, MessageDisposition};
 
@@ -169,13 +170,13 @@ async fn consume_stream(
                 };
 
                 let subject = msg.subject.to_string();
-                let incoming = IncomingMessage {
-                    subject: &subject,
-                    payload: &msg.payload,
-                    original_msg_id: extract_header(msg.headers.as_ref(), NATS_MESSAGE_ID),
-                    correlation_id: extract_header(msg.headers.as_ref(), "X-Correlation-Id"),
-                    delivery_count: msg.info().map(|info| info.delivered).unwrap_or(1),
-                };
+                let delivery_count = msg.info().map(|info| info.delivered).unwrap_or(1);
+                let incoming = build_incoming_message(
+                    &subject,
+                    &msg.payload,
+                    msg.headers.as_ref(),
+                    delivery_count,
+                );
 
                 let disposition =
                     process_identity_message(incoming, cfg, sync_service, dlq_publisher).await;
@@ -185,11 +186,46 @@ async fn consume_stream(
     }
 }
 
+pub(crate) fn build_incoming_message<'a>(
+    subject: &'a str,
+    payload: &'a [u8],
+    headers: Option<&async_nats::HeaderMap>,
+    delivery_count: i64,
+) -> IncomingMessage<'a> {
+    IncomingMessage {
+        subject,
+        payload,
+        original_msg_id: extract_header(headers, NATS_MESSAGE_ID),
+        correlation_id: extract_header(headers, "X-Correlation-Id"),
+        traceparent: extract_header_case_insensitive(headers, TRACEPARENT_HEADER),
+        tracestate: extract_header_case_insensitive(headers, TRACESTATE_HEADER),
+        delivery_count,
+    }
+}
+
 pub(crate) fn extract_header<N: async_nats::header::IntoHeaderName>(
     headers: Option<&async_nats::HeaderMap>,
     name: N,
 ) -> Option<String> {
     headers.and_then(|h| h.get(name)).map(ToString::to_string)
+}
+
+pub(crate) fn extract_header_case_insensitive(
+    headers: Option<&async_nats::HeaderMap>,
+    name: &str,
+) -> Option<String> {
+    headers.and_then(|map| {
+        map.iter().find_map(|(k, values)| {
+            if AsRef::<str>::as_ref(k).eq_ignore_ascii_case(name) {
+                values
+                    .first()
+                    .map(|v| v.as_str().trim().to_string())
+                    .filter(|v| !v.is_empty())
+            } else {
+                None
+            }
+        })
+    })
 }
 
 async fn apply_disposition(

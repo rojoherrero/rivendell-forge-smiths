@@ -223,6 +223,67 @@ fn validation_bounds_and_fail_fast_rules() {
             &[("LOG_LEVEL", "verbose"), ("DATABASE_PASSWORD", "s")],
             "logging.level",
         ),
+        // Observability
+        (
+            "empty observability.service_name",
+            "observability:\n  service_name: \"  \"\n",
+            &[("DATABASE_PASSWORD", "s")],
+            "observability.service_name",
+        ),
+        (
+            "unparseable observability.otlp_endpoint",
+            "",
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "://not-a-url"),
+                ("DATABASE_PASSWORD", "s"),
+            ],
+            "invalid observability.otlp_endpoint",
+        ),
+        (
+            "wrong observability.otlp_endpoint scheme",
+            "",
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "grpc://jaeger:4317"),
+                ("DATABASE_PASSWORD", "s"),
+            ],
+            "http:// or https://",
+        ),
+        (
+            "invalid observability.sampler",
+            "",
+            &[
+                ("OTEL_TRACES_SAMPLER", "random_sampler"),
+                ("DATABASE_PASSWORD", "s"),
+            ],
+            "observability.sampler",
+        ),
+        (
+            "negative observability.sampler_arg",
+            "",
+            &[
+                ("OTEL_TRACES_SAMPLER_ARG", "-0.01"),
+                ("DATABASE_PASSWORD", "s"),
+            ],
+            "observability.sampler_arg",
+        ),
+        (
+            "sampler_arg > 1.0",
+            "",
+            &[
+                ("OTEL_TRACES_SAMPLER_ARG", "1.5"),
+                ("DATABASE_PASSWORD", "s"),
+            ],
+            "observability.sampler_arg",
+        ),
+        (
+            "NaN observability.sampler_arg",
+            "",
+            &[
+                ("OTEL_TRACES_SAMPLER_ARG", "NaN"),
+                ("DATABASE_PASSWORD", "s"),
+            ],
+            "observability.sampler_arg",
+        ),
     ];
 
     for (name, overlay, env_pairs, want_err) in cases {

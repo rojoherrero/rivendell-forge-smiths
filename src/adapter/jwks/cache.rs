@@ -2,10 +2,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::DecodingKey;
+use opentelemetry::trace::Status;
 use serde::Deserialize;
 use tokio::sync::RwLock;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::domain::errors::DomainError;
+use crate::observability::inject_current_http_headers;
 
 #[derive(Debug, Deserialize)]
 struct JwksDocument {
@@ -83,18 +87,45 @@ impl JwksKeyStore {
             return Ok(());
         };
 
-        let resp = self
-            .http_client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| DomainError::Unavailable(format!("fetch jwks: {e}")))?;
+        let span = tracing::info_span!(
+            "http.client.jwks",
+            otel.name = "GET /.well-known/jwks.json",
+            otel.kind = "client",
+            http.request.method = "GET",
+            url.full = %url,
+            http.response.status_code = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
 
-        if !resp.status().is_success() {
-            return Err(DomainError::Unavailable(format!(
-                "jwks endpoint returned status {}",
-                resp.status()
-            )));
+        let resp = async {
+            let mut headers = http::HeaderMap::new();
+            inject_current_http_headers(&mut headers);
+            self.http_client
+                .get(url)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| DomainError::Unavailable(format!("fetch jwks: {e}")))
+        }
+        .instrument(span.clone())
+        .await;
+
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(err) => {
+                span.record("otel.status_code", "ERROR");
+                span.set_status(Status::error(err.to_string()));
+                return Err(err);
+            }
+        };
+
+        let status = resp.status();
+        span.record("http.response.status_code", i64::from(status.as_u16()));
+        if !status.is_success() {
+            let msg = format!("jwks endpoint returned status {status}");
+            span.record("otel.status_code", "ERROR");
+            span.set_status(Status::error(msg.clone()));
+            return Err(DomainError::Unavailable(msg));
         }
 
         let doc: JwksDocument = resp

@@ -117,3 +117,77 @@ fn push_list_filters_generates_expected_sql_clauses() {
     assert!(sql.contains(" AND s.availability = $3"));
     assert!(sql.contains(" AND EXISTS (SELECT 1 FROM smith_specialties sp"));
 }
+
+#[tokio::test]
+async fn outbox_insert_params_capture_active_w3c_trace_context_and_empty_when_noop() {
+    use std::sync::Arc;
+
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tokio::sync::Notify;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Registry;
+
+    use crate::adapter::postgres::unit_of_work::{build_outbox_insert_params, PostgresUnitOfWork};
+    use crate::domain::events::{EventContext, OutboundSmithEvent};
+    use crate::observability::extract_trace_context;
+
+    crate::observability::tests::init_test_tracing();
+
+    let event = OutboundSmithEvent::Onboarded {
+        ctx: EventContext {
+            event_id: Uuid::new_v4(),
+            correlation_id: "corr-uow".to_string(),
+            causation_id: String::new(),
+            occurred_at: Utc::now(),
+        },
+        identity_id: Uuid::new_v4(),
+        display_name: "Celebrimbor".to_string(),
+        rank: Rank::Master,
+        availability: Availability::Available,
+    };
+
+    // Without active OTel span -> empty traceparent/tracestate
+    let noop_params = build_outbox_insert_params(&event);
+    assert_eq!(noop_params.subject, "forge.smiths.v1.onboarded");
+    assert_eq!(noop_params.correlation_id, "corr-uow");
+    assert!(!noop_params.payload.is_empty());
+    assert!(noop_params.traceparent.is_empty());
+    assert!(noop_params.tracestate.is_empty());
+
+    // Inside active OTel span -> captures W3C traceparent and tracestate
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter)
+        .build();
+    let sub = Registry::default()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("uow-outbox-test")));
+
+    let trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let parent_cx = extract_trace_context(
+        &format!("00-{trace_hex}-00f067aa0ba902b7-01"),
+        "forge=outbox",
+    );
+
+    tracing::subscriber::with_default(sub, || {
+        let span = tracing::info_span!("smith.onboard");
+        let _ = span.set_parent(parent_cx);
+        let _entered = span.enter();
+
+        let traced_params = build_outbox_insert_params(&event);
+        assert!(traced_params
+            .traceparent
+            .starts_with(&format!("00-{trace_hex}-")));
+        assert_eq!(traced_params.tracestate, "forge=outbox");
+    });
+
+    // Exercise PostgresUnitOfWork constructors with lazy pool (zero network I/O)
+    let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://smiths:pw@127.0.0.1:5432/rivendell_forge")
+        .expect("lazy pool");
+    let _uow1 = PostgresUnitOfWork::new(lazy_pool.clone());
+    let _uow2 = PostgresUnitOfWork::with_outbox_notify(lazy_pool, Arc::new(Notify::new()));
+
+    let _ = provider.shutdown();
+}

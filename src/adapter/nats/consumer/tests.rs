@@ -99,6 +99,8 @@ async fn valid_event_and_duplicate_both_ack() {
             payload: &payload,
             original_msg_id: Some("msg-ok".to_string()),
             correlation_id: Some("corr-ok".to_string()),
+            traceparent: None,
+            tracestate: None,
             delivery_count: 1,
         },
         &cfg,
@@ -114,6 +116,8 @@ async fn valid_event_and_duplicate_both_ack() {
             payload: &payload,
             original_msg_id: Some("msg-ok".to_string()),
             correlation_id: Some("corr-ok".to_string()),
+            traceparent: None,
+            tracestate: None,
             delivery_count: 2,
         },
         &cfg,
@@ -137,6 +141,8 @@ async fn poison_pill_routes_to_dlq_and_terminates() {
             payload: b"not-valid-protobuf!!!",
             original_msg_id: Some("msg-poison-1".to_string()),
             correlation_id: Some("corr-1".to_string()),
+            traceparent: None,
+            tracestate: None,
             delivery_count: 1,
         },
         &cfg,
@@ -168,6 +174,8 @@ async fn poison_pill_naks_if_dlq_publish_fails() {
             payload: b"corrupt",
             original_msg_id: None,
             correlation_id: None,
+            traceparent: None,
+            tracestate: None,
             delivery_count: 1,
         },
         &cfg,
@@ -192,6 +200,8 @@ async fn transient_error_naks_until_max_deliver_then_routes_to_dlq() {
             payload: &payload,
             original_msg_id: Some("msg-1".to_string()),
             correlation_id: Some("corr-dlq".to_string()),
+            traceparent: None,
+            tracestate: None,
             delivery_count: 1,
         },
         &cfg,
@@ -208,6 +218,8 @@ async fn transient_error_naks_until_max_deliver_then_routes_to_dlq() {
             payload: &payload,
             original_msg_id: Some("msg-1".to_string()),
             correlation_id: Some("corr-dlq".to_string()),
+            traceparent: None,
+            tracestate: None,
             delivery_count: 3,
         },
         &cfg,
@@ -239,6 +251,8 @@ async fn exhausted_event_naks_if_dlq_fails_and_zero_max_deliver_never_dlqs() {
             payload: &payload,
             original_msg_id: Some("msg-2".to_string()),
             correlation_id: None,
+            traceparent: None,
+            tracestate: None,
             delivery_count: 5,
         },
         &cfg,
@@ -260,6 +274,8 @@ async fn exhausted_event_naks_if_dlq_fails_and_zero_max_deliver_never_dlqs() {
             payload: &payload,
             original_msg_id: None,
             correlation_id: None,
+            traceparent: None,
+            tracestate: None,
             delivery_count: 99,
         },
         &unlimited_cfg,
@@ -307,4 +323,206 @@ async fn pull_consumer_config_and_sleep_or_shutdown_behave_as_expected() {
         Some("corr-42")
     );
     assert_eq!(extract_header(Some(&headers), "X-Missing"), None);
+
+    // Case-insensitive header extraction for W3C trace headers
+    headers.insert(
+        "Traceparent",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    );
+    headers.insert("TRACESTATE", "  ");
+    assert_eq!(
+        extract_header_case_insensitive(Some(&headers), "traceparent").as_deref(),
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    );
+    assert_eq!(
+        extract_header_case_insensitive(Some(&headers), "tracestate"),
+        None
+    );
+    assert_eq!(extract_header_case_insensitive(None, "traceparent"), None);
+
+    let incoming =
+        build_incoming_message("forge.identity.v1.created", b"payload", Some(&headers), 2);
+    assert_eq!(incoming.subject, "forge.identity.v1.created");
+    assert_eq!(incoming.original_msg_id.as_deref(), Some("msg-42"));
+    assert_eq!(incoming.correlation_id.as_deref(), Some("corr-42"));
+    assert_eq!(
+        incoming.traceparent.as_deref(),
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    );
+    assert_eq!(incoming.tracestate, None);
+    assert_eq!(incoming.delivery_count, 2);
+}
+
+struct TraceCapturingHandler {
+    captured_traceparent: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl IdentityEventHandler for TraceCapturingHandler {
+    async fn handle_event(&self, _event: InboundIdentityEvent) -> Result<bool, DomainError> {
+        let carrier = crate::observability::capture_current_trace_context();
+        *self.captured_traceparent.lock().unwrap() = Some(carrier.traceparent);
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn consumer_creates_child_of_span_from_nats_w3c_headers_and_propagates_to_handler() {
+    use opentelemetry::trace::{SpanKind, TracerProvider as _};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Registry;
+
+    crate::observability::tests::init_test_tracing();
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let tracer = provider.tracer("consumer-otel-test");
+    let subscriber = Registry::default()
+        .with(tracing_opentelemetry::layer().with_tracer(tracer))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+
+    let handler = TraceCapturingHandler {
+        captured_traceparent: Mutex::new(None),
+    };
+    let dlq = RecordingDlq::default();
+    let cfg = test_cfg();
+    let payload = sample_identity_created_bytes();
+
+    let trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let remote_producer_span = "00f067aa0ba902b7";
+
+    let disp = process_identity_message(
+        IncomingMessage {
+            subject: "forge.identity.v1.created",
+            payload: &payload,
+            original_msg_id: None,
+            correlation_id: None,
+            traceparent: Some(format!("00-{trace_hex}-{remote_producer_span}-01")),
+            tracestate: Some("id=1".to_string()),
+            delivery_count: 1,
+        },
+        &cfg,
+        &handler,
+        &dlq,
+    )
+    .with_subscriber(subscriber)
+    .await;
+
+    assert_eq!(disp, MessageDisposition::Ack);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 1);
+    let span = &spans[0];
+    assert_eq!(span.name.as_ref(), "forge.identity.v1.created process");
+    assert_eq!(span.span_kind, SpanKind::Consumer);
+    assert_eq!(span.span_context.trace_id().to_string(), trace_hex);
+    assert_eq!(span.parent_span_id.to_string(), remote_producer_span);
+
+    let has_attr = |key: &str, expected: &str| {
+        span.attributes
+            .iter()
+            .any(|kv| kv.key.as_str() == key && kv.value.as_str() == expected)
+    };
+    assert!(has_attr("messaging.system", "nats"));
+    assert!(has_attr(
+        "messaging.destination.name",
+        "forge.identity.v1.created"
+    ));
+    assert!(has_attr("forge.correlation_id", "corr-dlq"));
+
+    // Downstream handler observed the consumer span's active trace context!
+    let downstream_tp = handler
+        .captured_traceparent
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handler should capture active traceparent");
+    assert_eq!(
+        downstream_tp,
+        format!("00-{trace_hex}-{}-01", span.span_context.span_id())
+    );
+
+    // Also verify decode error and handler error mark the CONSUMER span as ERROR
+    let err_exporter = InMemorySpanExporter::default();
+    let err_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(err_exporter.clone())
+        .build();
+    let err_sub = Registry::default()
+        .with(tracing_opentelemetry::layer().with_tracer(err_provider.tracer("consumer-err-test")))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+
+    let failing_handler = StubHandler(Err(DomainError::Unavailable("db busy".to_string())));
+    let failing_dlq = RecordingDlq {
+        fail: true,
+        ..Default::default()
+    };
+    async {
+        let disp_decode = process_identity_message(
+            IncomingMessage {
+                subject: "forge.identity.v1.created",
+                payload: b"corrupt",
+                original_msg_id: Some("msg-bad".to_string()),
+                correlation_id: Some("corr-bad".to_string()),
+                traceparent: Some(format!("00-{trace_hex}-{remote_producer_span}-01")),
+                tracestate: None,
+                delivery_count: 1,
+            },
+            &cfg,
+            &failing_handler,
+            &dlq,
+        )
+        .await;
+        assert_eq!(disp_decode, MessageDisposition::Term);
+
+        let disp_err = process_identity_message(
+            IncomingMessage {
+                subject: "forge.identity.v1.created",
+                payload: &payload,
+                original_msg_id: Some("msg-err".to_string()),
+                correlation_id: Some("corr-err".to_string()),
+                traceparent: Some(format!("00-{trace_hex}-{remote_producer_span}-01")),
+                tracestate: None,
+                delivery_count: 1,
+            },
+            &cfg,
+            &failing_handler,
+            &dlq,
+        )
+        .await;
+        assert_eq!(disp_err, MessageDisposition::Nak(cfg.nak_delay));
+
+        let disp_exhausted = process_identity_message(
+            IncomingMessage {
+                subject: "forge.identity.v1.created",
+                payload: &payload,
+                original_msg_id: Some("msg-exhausted".to_string()),
+                correlation_id: Some("corr-ex".to_string()),
+                traceparent: Some(format!("00-{trace_hex}-{remote_producer_span}-01")),
+                tracestate: None,
+                delivery_count: 3,
+            },
+            &cfg,
+            &failing_handler,
+            &failing_dlq,
+        )
+        .await;
+        assert_eq!(disp_exhausted, MessageDisposition::Nak(cfg.nak_delay));
+    }
+    .with_subscriber(err_sub)
+    .await;
+
+    let err_spans = err_exporter.get_finished_spans().unwrap();
+    assert_eq!(err_spans.len(), 3);
+    for s in &err_spans {
+        assert!(matches!(
+            s.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+    }
+
+    let _ = err_provider.shutdown();
+    let _ = provider.shutdown();
 }

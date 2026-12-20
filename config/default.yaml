@@ -42,3 +42,9 @@ auth:
 logging:
   dir: ""
   level: info
+
+observability:
+  service_name: rivendell-forge-smiths
+  otlp_endpoint: ""
+  sampler: parentbased_always_on
+  sampler_arg: 1.0

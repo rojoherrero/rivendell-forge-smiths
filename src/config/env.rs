@@ -11,7 +11,7 @@ pub(crate) fn apply_env_overrides(
     cfg: &mut Config,
     getenv: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<()> {
-    let string_bindings: [(&str, &mut String); 13] = [
+    let string_bindings: [(&str, &mut String); 16] = [
         ("DATABASE_URL", &mut cfg.database.url),
         ("DATABASE_HOST", &mut cfg.database.host),
         ("DATABASE_NAME", &mut cfg.database.name),
@@ -25,6 +25,12 @@ pub(crate) fn apply_env_overrides(
         ("IDENTITY_JWKS_URL", &mut cfg.auth.jwks_url),
         ("JWT_ISSUER", &mut cfg.auth.issuer),
         ("JWT_AUDIENCE", &mut cfg.auth.audience),
+        ("OTEL_SERVICE_NAME", &mut cfg.observability.service_name),
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            &mut cfg.observability.otlp_endpoint,
+        ),
+        ("OTEL_TRACES_SAMPLER", &mut cfg.observability.sampler),
     ];
     for (key, dst) in string_bindings {
         if let Some(val) = non_empty_env(getenv, key) {
@@ -59,6 +65,11 @@ pub(crate) fn apply_env_overrides(
     )?;
     override_duration(getenv, "JWKS_HTTP_TIMEOUT", &mut cfg.auth.jwks_http_timeout)?;
     override_duration(getenv, "JWT_LEEWAY", &mut cfg.auth.jwt_leeway)?;
+    override_parsed(
+        getenv,
+        "OTEL_TRACES_SAMPLER_ARG",
+        &mut cfg.observability.sampler_arg,
+    )?;
 
     Ok(())
 }

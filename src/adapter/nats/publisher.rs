@@ -1,9 +1,11 @@
 use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use async_nats::jetstream::{self, stream};
 use async_trait::async_trait;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 use crate::domain::errors::DomainError;
+use crate::observability::inject_nats_headers;
 
 pub(crate) fn smiths_stream_config(stream_name: &str) -> stream::Config {
     stream::Config {
@@ -34,6 +36,8 @@ pub(crate) fn build_publish_headers(
     if !correlation_id.is_empty() {
         headers.insert("X-Correlation-Id", correlation_id);
     }
+    let cx = tracing::Span::current().context();
+    inject_nats_headers(&cx, &mut headers);
     headers
 }
 

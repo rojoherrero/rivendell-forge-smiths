@@ -170,6 +170,8 @@ async fn relay_publishes_and_retries_failed_events_after_backoff() {
                 subject: "forge.smiths.v1.onboarded".to_string(),
                 correlation_id: "c1".to_string(),
                 payload: vec![1, 2],
+                traceparent: String::new(),
+                tracestate: String::new(),
                 attempts: 0,
             },
             published_at: None,
@@ -183,6 +185,8 @@ async fn relay_publishes_and_retries_failed_events_after_backoff() {
                 subject: "forge.smiths.v1.deactivated".to_string(),
                 correlation_id: "c2".to_string(),
                 payload: vec![3, 4],
+                traceparent: String::new(),
+                tracestate: String::new(),
                 attempts: 0,
             },
             published_at: None,
@@ -242,6 +246,8 @@ async fn relay_schedules_retry_on_publish_timeout() {
             subject: "forge.smiths.v1.onboarded".to_string(),
             correlation_id: "c-timeout".to_string(),
             payload: vec![9],
+            traceparent: String::new(),
+            tracestate: String::new(),
             attempts: 0,
         },
         published_at: None,
@@ -321,6 +327,8 @@ async fn relay_run_handles_notify_poll_store_error_and_shutdown() {
                     subject: "forge.smiths.v1.onboarded".to_string(),
                     correlation_id: "c-run".to_string(),
                     payload: vec![1],
+                    traceparent: String::new(),
+                    tracestate: String::new(),
                     attempts: 0,
                 },
                 published_at: None,
@@ -357,4 +365,217 @@ async fn relay_run_handles_notify_poll_store_error_and_shutdown() {
     tokio::time::sleep(Duration::from_millis(35)).await;
     tx2.send(true).unwrap();
     handle2.await.unwrap();
+}
+
+struct TraceCapturingPublisher {
+    captured_traceparent: Mutex<Option<String>>,
+    captured_tracestate: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl RawEventPublisher for TraceCapturingPublisher {
+    async fn publish_raw(
+        &self,
+        _subject: &str,
+        _event_id: Uuid,
+        _correlation_id: &str,
+        _payload: Vec<u8>,
+    ) -> Result<(), DomainError> {
+        let carrier = crate::observability::capture_current_trace_context();
+        *self.captured_traceparent.lock().unwrap() = Some(carrier.traceparent);
+        *self.captured_tracestate.lock().unwrap() = Some(carrier.tracestate);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn relay_reconstructs_parent_context_and_emits_producer_span() {
+    use opentelemetry::trace::{SpanKind, TracerProvider as _};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Registry;
+
+    crate::observability::tests::init_test_tracing();
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let tracer = provider.tracer("outbox-relay-test");
+    let subscriber = Registry::default().with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+    let trace_hex = "0af7651916cd43dd8448eb211c80319c";
+    let parent_span_hex = "b7ad6b7169203331";
+    let ev = Uuid::new_v4();
+    let rows = Arc::new(Mutex::new(vec![FakeRow {
+        rec: OutboxRecord {
+            id: 42,
+            event_id: ev,
+            subject: "forge.smiths.v1.profile_updated".to_string(),
+            correlation_id: "corr-outbox-42".to_string(),
+            payload: vec![1, 2, 3],
+            traceparent: format!("00-{trace_hex}-{parent_span_hex}-01"),
+            tracestate: "forge=smiths".to_string(),
+            attempts: 0,
+        },
+        published_at: None,
+        last_error: None,
+        next_attempt_at: Utc::now() - chrono::Duration::seconds(1),
+    }]));
+
+    let store = Arc::new(FakeStore {
+        rows: Arc::clone(&rows),
+        fail_claim: false,
+    });
+    let publisher = Arc::new(TraceCapturingPublisher {
+        captured_traceparent: Mutex::new(None),
+        captured_tracestate: Mutex::new(None),
+    });
+
+    let relay = OutboxRelay::with_store(
+        store,
+        publisher.clone(),
+        Arc::new(Notify::new()),
+        OutboxRelayConfig::default(),
+    );
+
+    let count = relay
+        .process_batch()
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 1);
+    let span = &spans[0];
+    assert_eq!(
+        span.name.as_ref(),
+        "forge.smiths.v1.profile_updated publish"
+    );
+    assert_eq!(span.span_kind, SpanKind::Producer);
+    assert_eq!(span.span_context.trace_id().to_string(), trace_hex);
+    assert_eq!(span.parent_span_id.to_string(), parent_span_hex);
+
+    let has_attr = |key: &str, expected: &str| {
+        span.attributes
+            .iter()
+            .any(|kv| kv.key.as_str() == key && kv.value.as_str() == expected)
+    };
+    assert!(has_attr("messaging.system", "nats"));
+    assert!(has_attr(
+        "messaging.destination.name",
+        "forge.smiths.v1.profile_updated"
+    ));
+    assert!(has_attr("messaging.message.id", &ev.to_string()));
+    assert!(has_attr("forge.correlation_id", "corr-outbox-42"));
+
+    // Publisher received the PRODUCER span's active context so NATS headers link downstream
+    let pub_tp = publisher
+        .captured_traceparent
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("publisher should observe producer span traceparent");
+    assert_eq!(
+        pub_tp,
+        format!("00-{trace_hex}-{}-01", span.span_context.span_id())
+    );
+    assert_eq!(
+        publisher.captured_tracestate.lock().unwrap().as_deref(),
+        Some("forge=smiths")
+    );
+
+    // Also verify publish error and timeout mark the PRODUCER span with ERROR status
+    let err_exporter = InMemorySpanExporter::default();
+    let err_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(err_exporter.clone())
+        .build();
+    let err_sub = Registry::default()
+        .with(tracing_opentelemetry::layer().with_tracer(err_provider.tracer("outbox-err-test")))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+
+    let ev_fail = Uuid::new_v4();
+    let ev_timeout = Uuid::new_v4();
+    let err_rows = Arc::new(Mutex::new(vec![
+        FakeRow {
+            rec: OutboxRecord {
+                id: 50,
+                event_id: ev_fail,
+                subject: "forge.smiths.v1.onboarded".to_string(),
+                correlation_id: "corr-fail".to_string(),
+                payload: vec![1],
+                traceparent: format!("00-{trace_hex}-{parent_span_hex}-01"),
+                tracestate: String::new(),
+                attempts: 0,
+            },
+            published_at: None,
+            last_error: None,
+            next_attempt_at: Utc::now() - chrono::Duration::seconds(1),
+        },
+        FakeRow {
+            rec: OutboxRecord {
+                id: 51,
+                event_id: ev_timeout,
+                subject: "forge.smiths.v1.onboarded".to_string(),
+                correlation_id: "corr-timeout".to_string(),
+                payload: vec![2],
+                traceparent: format!("00-{trace_hex}-{parent_span_hex}-01"),
+                tracestate: String::new(),
+                attempts: 0,
+            },
+            published_at: None,
+            last_error: None,
+            next_attempt_at: Utc::now() - chrono::Duration::seconds(1),
+        },
+    ]));
+
+    let err_relay = OutboxRelay::with_store(
+        Arc::new(FakeStore {
+            rows: err_rows,
+            fail_claim: false,
+        }),
+        Arc::new(FakePublisher {
+            fail_ids: Mutex::new(HashSet::from([ev_fail])),
+            delay: Duration::from_millis(50),
+            published: Mutex::new(Vec::new()),
+        }),
+        Arc::new(Notify::new()),
+        OutboxRelayConfig {
+            publish_timeout: Duration::from_millis(15),
+            ..OutboxRelayConfig::default()
+        },
+    );
+
+    let err_count = err_relay
+        .process_batch()
+        .with_subscriber(err_sub)
+        .await
+        .unwrap();
+    assert_eq!(err_count, 2);
+
+    let err_spans = err_exporter.get_finished_spans().unwrap();
+    assert_eq!(err_spans.len(), 2);
+    assert!(matches!(
+        err_spans[0].status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+    assert!(matches!(
+        err_spans[1].status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+
+    // Exercise OutboxRelay::new / PostgresOutboxStore::new lazy-pool constructor wiring
+    let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://smiths:pw@127.0.0.1:5432/rivendell_forge")
+        .expect("lazy pool");
+    let _relay_from_pool = OutboxRelay::new(
+        lazy_pool,
+        publisher,
+        Arc::new(Notify::new()),
+        OutboxRelayConfig::default(),
+    );
+
+    let _ = err_provider.shutdown();
+    let _ = provider.shutdown();
 }

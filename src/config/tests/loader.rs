@@ -89,6 +89,11 @@ logging:
 
     assert_eq!(cfg.logging.log_dir(), Some("/var/log/forge"));
     assert_eq!(cfg.logging.level, "info");
+
+    assert_eq!(cfg.observability.service_name, "rivendell-forge-smiths");
+    assert_eq!(cfg.observability.otlp_endpoint(), None);
+    assert_eq!(cfg.observability.sampler, "parentbased_always_on");
+    assert!((cfg.observability.sampler_arg - 1.0).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -211,6 +216,11 @@ auth:
 logging:
   dir: /tmp/ov-logs
   level: warn
+observability:
+  service_name: smiths-overlay
+  otlp_endpoint: https://otel.internal:4318
+  sampler: traceidratio
+  sampler_arg: 0.5
 "#;
     let files = HashMap::from([
         ("/etc/forge/default.yaml", repo_default_yaml()),
@@ -233,6 +243,13 @@ logging:
     assert_eq!(cfg.outbox.max_backoff, Duration::from_secs(45));
     assert_eq!(cfg.auth.jwt_leeway, Duration::from_secs(15));
     assert_eq!(cfg.logging.level, "warn");
+    assert_eq!(cfg.observability.service_name, "smiths-overlay");
+    assert_eq!(
+        cfg.observability.otlp_endpoint(),
+        Some("https://otel.internal:4318")
+    );
+    assert_eq!(cfg.observability.sampler, "traceidratio");
+    assert!((cfg.observability.sampler_arg - 0.5).abs() < f64::EPSILON);
 }
 
 #[test]

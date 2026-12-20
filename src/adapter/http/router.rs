@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::http::HeaderName;
+use axum::middleware;
 use axum::routing::{get, put};
 use axum::Router;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
-use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::adapter::http::handlers;
+use crate::adapter::http::tracing_mw::trace_http_request;
 use crate::app::smith_service::SmithService;
 use crate::domain::errors::DomainError;
 use crate::domain::model::{
@@ -111,6 +112,6 @@ pub fn build_router(state: AppState) -> Router {
         )
         .with_state(state)
         .layer(PropagateRequestIdLayer::new(x_request_id.clone()))
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(trace_http_request))
         .layer(SetRequestIdLayer::new(x_request_id, MakeRequestUuid))
 }

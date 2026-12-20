@@ -541,3 +541,113 @@ async fn from_config_applies_custom_jwt_leeway_and_timeout() {
     ));
     assert!(lenient_verifier.verify(&recently_expired).await.is_ok());
 }
+
+#[tokio::test]
+async fn jwks_refresh_injects_w3c_traceparent_header_from_active_span() {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing::Instrument;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Registry;
+
+    use crate::observability::extract_trace_context;
+
+    crate::observability::tests::init_test_tracing();
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let tracer = provider.tracer("jwks-test");
+    let subscriber = Registry::default().with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+    let (_enc, pub_b64) = make_keypair();
+    let body = jwks_body(&[("key-1", &pub_b64)]);
+    let seen_traceparent = Arc::new(StdRwLock::new(None::<String>));
+    let seen_clone = Arc::clone(&seen_traceparent);
+
+    let app = Router::new().route(
+        "/.well-known/jwks.json",
+        get(move |headers: axum::http::HeaderMap| {
+            let body = body.clone();
+            let seen = Arc::clone(&seen_clone);
+            async move {
+                let tp = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                *seen.write().unwrap() = tp;
+                (StatusCode::OK, [("content-type", "application/json")], body)
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let verifier = JwksTokenVerifier::new(
+        format!("http://{addr}/.well-known/jwks.json"),
+        "rivendell-forge-identity".to_string(),
+        "rivendell-forge".to_string(),
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+
+    let trace_hex = "11112222333344445555666677778888";
+    let parent_span_hex = "9999aaaabbbbcccc";
+    let parent_cx = extract_trace_context(&format!("00-{trace_hex}-{parent_span_hex}-01"), "");
+
+    async {
+        let parent = tracing::info_span!("incoming.req");
+        let _ = parent.set_parent(parent_cx);
+        verifier.refresh().instrument(parent).await.unwrap();
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let got_tp = seen_traceparent
+        .read()
+        .unwrap()
+        .clone()
+        .expect("outbound JWKS request must carry W3C traceparent");
+    assert!(
+        got_tp.starts_with(&format!("00-{trace_hex}-")),
+        "expected traceparent with trace_id {trace_hex}, got {got_tp}"
+    );
+
+    // Also verify unreachable JWKS marks CLIENT span as ERROR
+    let err_exporter = InMemorySpanExporter::default();
+    let err_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(err_exporter.clone())
+        .build();
+    let err_sub = Registry::default()
+        .with(tracing_opentelemetry::layer().with_tracer(err_provider.tracer("jwks-err")))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+    let dead_verifier = JwksTokenVerifier::new(
+        "http://127.0.0.1:1/.well-known/jwks.json".to_string(),
+        "rivendell-forge-identity".to_string(),
+        "rivendell-forge".to_string(),
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(dead_verifier
+        .refresh()
+        .with_subscriber(err_sub)
+        .await
+        .is_err());
+    let err_spans = err_exporter.get_finished_spans().unwrap();
+    assert_eq!(err_spans.len(), 1);
+    assert!(matches!(
+        err_spans[0].status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+
+    let _ = err_provider.shutdown();
+    let _ = provider.shutdown();
+}

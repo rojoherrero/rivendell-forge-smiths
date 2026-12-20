@@ -2,12 +2,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use opentelemetry::trace::Status;
 use sqlx::PgPool;
 use tokio::sync::{watch, Notify};
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use super::{OutboxBatchTx, OutboxRecord, OutboxStore, PostgresOutboxStore};
 use crate::adapter::nats::publisher::RawEventPublisher;
 use crate::domain::errors::DomainError;
+use crate::observability::extract_trace_context;
 
 pub struct OutboxRelayConfig {
     pub poll_interval: Duration,
@@ -127,25 +131,53 @@ impl OutboxRelay {
         mut rec: OutboxRecord,
     ) -> Result<(), DomainError> {
         let payload = std::mem::take(&mut rec.payload);
-        let pub_result = tokio::time::timeout(
-            self.cfg.publish_timeout,
-            self.publisher
-                .publish_raw(&rec.subject, rec.event_id, &rec.correlation_id, payload),
-        )
-        .await;
+        let parent_cx = extract_trace_context(&rec.traceparent, &rec.tracestate);
+        let span_name = format!("{} publish", rec.subject);
+        let span = tracing::info_span!(
+            "nats.publish",
+            otel.name = %span_name,
+            otel.kind = "producer",
+            messaging.system = "nats",
+            messaging.destination.name = %rec.subject,
+            messaging.message.id = %rec.event_id,
+            forge.correlation_id = %rec.correlation_id,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _ = span.set_parent(parent_cx);
 
-        match pub_result {
-            Ok(Ok(())) => batch.mark_published(rec.id, (self.clock)()).await,
-            Ok(Err(err)) => {
-                self.schedule_retry(batch, &rec, &err.to_string(), "failed to publish")
-                    .await
-            }
-            Err(_) => {
-                let msg = format!("publish timeout after {:?}", self.cfg.publish_timeout);
-                self.schedule_retry(batch, &rec, &msg, "timed out publishing")
-                    .await
+        let span_inner = span.clone();
+        async move {
+            let pub_result = tokio::time::timeout(
+                self.cfg.publish_timeout,
+                self.publisher.publish_raw(
+                    &rec.subject,
+                    rec.event_id,
+                    &rec.correlation_id,
+                    payload,
+                ),
+            )
+            .await;
+
+            match pub_result {
+                Ok(Ok(())) => batch.mark_published(rec.id, (self.clock)()).await,
+                Ok(Err(err)) => {
+                    let err_msg = err.to_string();
+                    span_inner.record("otel.status_code", "ERROR");
+                    span_inner.set_status(Status::error(err_msg.clone()));
+                    self.schedule_retry(batch, &rec, &err_msg, "failed to publish")
+                        .await
+                }
+                Err(_) => {
+                    let msg = format!("publish timeout after {:?}", self.cfg.publish_timeout);
+                    span_inner.record("otel.status_code", "ERROR");
+                    span_inner.set_status(Status::error(msg.clone()));
+                    self.schedule_retry(batch, &rec, &msg, "timed out publishing")
+                        .await
+                }
             }
         }
+        .instrument(span)
+        .await
     }
 
     async fn schedule_retry(

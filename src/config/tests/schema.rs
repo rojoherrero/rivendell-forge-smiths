@@ -75,6 +75,9 @@ fn config_debug_and_display_redact_database_credentials() {
     assert!(!combined.contains("super-secret-smiths-pass"));
     assert!(debug_out.contains("[REDACTED]"));
     assert!(display_out.contains("[REDACTED]"));
+    assert!(display_out.contains("rivendell-forge-smiths"));
+    assert!(display_out.contains("endpoint=disabled"));
+    assert!(display_out.contains("parentbased_always_on"));
 
     // Also exercise empty-url redaction branch
     let mut cleared = cfg;

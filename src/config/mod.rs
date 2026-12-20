@@ -14,7 +14,8 @@ use serde::de::DeserializeOwned;
 
 pub use duration::parse_duration;
 pub use schema::{
-    AuthConfig, Config, DatabaseConfig, LoggingConfig, NatsConfig, OutboxConfig, ServerConfig,
+    AuthConfig, Config, DatabaseConfig, LoggingConfig, NatsConfig, ObservabilityConfig,
+    OutboxConfig, ServerConfig,
 };
 
 use self::env::{apply_env_overrides, apply_secret_files, non_empty_env, override_parsed};
