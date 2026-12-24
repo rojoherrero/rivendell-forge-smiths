@@ -1,5 +1,7 @@
 # `rivendell-forge-smiths` (Rust — Slice 2)
 
+![Rust](https://img.shields.io/badge/Rust-Axum%20%2B%20SQLx-CE422B?logo=rust&logoColor=white) ![Coverage](https://img.shields.io/badge/coverage-81.0%25-brightgreen) ![Interface](https://img.shields.io/badge/interface-REST%20%C2%B7%20NATS%20%C2%B7%20OTel-6E56CF) ![License](https://img.shields.io/badge/license-MIT-blue)
+
 Forge workforce management microservice for **The Forge of Rivendell** — manages smith profiles (craft specialties, forge rank, availability, active status), authenticates callers statelessly via `identity`'s Ed25519 JWKS, and reacts idempotently to identity lifecycle events over NATS JetStream.
 
 ## Architecture & Flow
