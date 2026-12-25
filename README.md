@@ -1,6 +1,6 @@
 # `rivendell-forge-smiths` (Rust — Slice 2)
 
-![Rust](https://img.shields.io/badge/Rust-Axum%20%2B%20SQLx-CE422B?logo=rust&logoColor=white) ![Coverage](https://img.shields.io/badge/coverage-81.0%25-brightgreen) ![Interface](https://img.shields.io/badge/interface-REST%20%C2%B7%20NATS%20%C2%B7%20OTel-6E56CF) ![License](https://img.shields.io/badge/license-MIT-blue)
+![Rust](https://img.shields.io/badge/Rust-Axum%20%2B%20SQLx-CE422B?logo=rust&logoColor=white) ![Coverage](https://img.shields.io/badge/coverage-87.1%25-brightgreen) ![Interface](https://img.shields.io/badge/interface-REST%20%C2%B7%20NATS%20%C2%B7%20OTel-6E56CF) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 Forge workforce management microservice for **The Forge of Rivendell** — manages smith profiles (craft specialties, forge rank, availability, active status), authenticates callers statelessly via `identity`'s Ed25519 JWKS, and reacts idempotently to identity lifecycle events over NATS JetStream.
 
@@ -15,10 +15,13 @@ flowchart LR
 
     NATS["NATS JetStream"] -. "FORGE_IDENTITY (Protobuf pull consumer)" .-> Consumer["NATS Consumer Adapter"]
     Consumer --> App
+    Consumer -->|"Poison pills / max_deliver"| DLQ["FORGE_DLQ Publisher"]
+    DLQ --> NATS
 
     App -->|"UnitOfWork (TxScope)"| PG["Postgres Adapter (sqlx runtime + embedded migrations)"]
-    PG --> DB[("PostgreSQL (smiths schema)")]
-    App -->|"FORGE_SMITHS (Protobuf)"| Pub["NATS Publisher Adapter"]
+    PG --> DB[("PostgreSQL (smiths schema + outbox_events)")]
+    DB -. "FOR UPDATE SKIP LOCKED" .-> Relay["OutboxRelay"]
+    Relay -->|"FORGE_SMITHS (Protobuf)"| Pub["NATS Publisher Adapter"]
     Pub --> NATS
 ```
 
@@ -31,6 +34,8 @@ flowchart LR
   - [ADR 0003 — Identity & Smiths Boundary](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0003-auth-and-workforce-boundary.md)
   - [ADR 0005 — Pragmatic Hexagonal Architecture & Unit of Work](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0005-service-internal-architecture.md)
   - [ADR 0007 — Rust Service Baseline & Testing](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0007-rust-service-stack-and-testing.md)
+  - [ADR 0011 — Externalized Configuration & Secrets Vault](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0011-config-and-secrets-vault.md)
+  - [ADR 0012 — OpenTelemetry & Distributed Observability](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0012-opentelemetry-and-distributed-observability.md)
 
 ## Quick Start (Local)
 

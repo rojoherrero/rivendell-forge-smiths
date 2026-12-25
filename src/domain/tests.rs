@@ -119,6 +119,23 @@ fn profile_patch_validation_and_helpers() {
         Err(DomainError::Validation(_))
     ));
 
+    // Multi-byte UTF-8 display_name is validated by Unicode character count, not byte length.
+    let utf8_name_120 = ProfilePatch {
+        display_name: Some("ë".repeat(120)),
+        ..Default::default()
+    };
+    assert_eq!(utf8_name_120.display_name.as_ref().unwrap().len(), 240);
+    assert!(utf8_name_120.validate().is_ok());
+
+    let utf8_name_121 = ProfilePatch {
+        display_name: Some("ë".repeat(121)),
+        ..Default::default()
+    };
+    assert!(matches!(
+        utf8_name_121.validate(),
+        Err(DomainError::Validation(_))
+    ));
+
     let long_bio = ProfilePatch {
         bio: Some("é".repeat(501)),
         ..Default::default()

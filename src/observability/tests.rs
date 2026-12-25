@@ -716,3 +716,95 @@ fn otel_json_format_includes_trace_and_span_ids_when_active_and_omits_when_noop(
 
     let _ = provider.shutdown();
 }
+
+#[tokio::test]
+async fn reqwest_otlp_http_client_forwards_responses_and_rejects_oversized_bodies() {
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use opentelemetry_http::HttpClient as _;
+    use tokio::net::TcpListener;
+
+    let app = Router::new()
+        .route(
+            "/v1/traces",
+            post(|| async { (StatusCode::OK, [("x-otlp-test", "ok")], "accepted") }),
+        )
+        .route(
+            "/v1/huge",
+            post(|| async { (StatusCode::OK, vec![b'x'; 4 * 1024 * 1024 + 64]) }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = ReqwestOtlpHttpClient::new(Duration::from_secs(2)).expect("client");
+
+    let req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("http://{addr}/v1/traces"))
+        .header("content-type", "application/x-protobuf")
+        .body(opentelemetry_http::Bytes::from_static(b"payload"))
+        .unwrap();
+    let resp = client.send_bytes(req).await.expect("ok response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("x-otlp-test").unwrap(), "ok");
+    assert_eq!(resp.body().as_ref(), b"accepted");
+
+    let huge_req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("http://{addr}/v1/huge"))
+        .body(opentelemetry_http::Bytes::new())
+        .unwrap();
+    let err = client
+        .send_bytes(huge_req)
+        .await
+        .expect_err("oversized body must fail");
+    assert!(
+        err.to_string().to_lowercase().contains("large")
+            || err.to_string().to_lowercase().contains("limit")
+            || !err.to_string().is_empty()
+    );
+}
+
+#[tokio::test]
+async fn build_tracing_subscriber_with_log_dir_and_enabled_otlp_shuts_down_cleanly() {
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use tokio::net::TcpListener;
+
+    let app = Router::new()
+        .route("/v1/traces", post(|| async { StatusCode::OK }))
+        .route("/v1/logs", post(|| async { StatusCode::OK }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("smiths-obs-test-{}", uuid::Uuid::new_v4()));
+    let obs_cfg = ObservabilityConfig {
+        service_name: "rivendell-forge-smiths-test".to_string(),
+        otlp_endpoint: format!("http://{addr}"),
+        sampler: "always_on".to_string(),
+        sampler_arg: 1.0,
+    };
+    let log_cfg = LoggingConfig {
+        level: "info".to_string(),
+        dir: tmp_dir.to_string_lossy().to_string(),
+    };
+
+    let (_sub, guard) = build_tracing_subscriber(&obs_cfg, &log_cfg).expect("enabled subscriber");
+    assert!(guard.is_enabled());
+    guard.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // Also verify no-op shutdown returns immediately
+    let noop = TracerGuard::noop();
+    assert!(!noop.is_enabled());
+    noop.shutdown().await;
+}

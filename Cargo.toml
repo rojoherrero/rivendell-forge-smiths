@@ -32,7 +32,6 @@ serde_yaml_ng = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "migrate", "macros"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["request-id", "util"] }
 tracing = "0.1"
 tracing-opentelemetry = { version = "0.34", default-features = false }
@@ -45,6 +44,7 @@ base64 = "0.22"
 http-body-util = "0.1"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
 ring = "0.17"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 lto = true

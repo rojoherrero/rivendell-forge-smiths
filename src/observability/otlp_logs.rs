@@ -11,8 +11,8 @@ use crate::config::ObservabilityConfig;
 
 use super::tracer::{service_resource, ReqwestOtlpHttpClient, OTLP_HTTP_TIMEOUT};
 
-/// Normalizes an OTLP base URL (e.g. `http://aspire-dashboard:18890` or
-/// `http://aspire-dashboard:18890/`) into the standard OTLP/HTTP log signal
+/// Normalizes an OTLP base URL (e.g. `http://otel-lgtm:4318` or
+/// `http://otel-lgtm:4318/`) into the standard OTLP/HTTP log signal
 /// endpoint (`<base>/v1/logs`).
 pub fn logs_endpoint(base_endpoint: &str) -> String {
     let trimmed = base_endpoint.trim().trim_end_matches('/');

@@ -651,3 +651,217 @@ async fn jwks_refresh_injects_w3c_traceparent_header_from_active_span() {
     let _ = err_provider.shutdown();
     let _ = provider.shutdown();
 }
+
+async fn start_delayed_mock_jwks(
+    initial_body: String,
+    delay: Duration,
+) -> (String, Arc<MockJwksState>) {
+    let state = Arc::new(MockJwksState {
+        status: StdRwLock::new(StatusCode::OK),
+        body: StdRwLock::new(initial_body),
+        requests: AtomicUsize::new(0),
+    });
+
+    let app = Router::new()
+        .route(
+            "/.well-known/jwks.json",
+            get(move |State(s): State<Arc<MockJwksState>>| async move {
+                s.requests.fetch_add(1, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let status = *s.status.read().unwrap();
+                let body = s.body.read().unwrap().clone();
+                (status, [("content-type", "application/json")], body)
+            }),
+        )
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    (format!("http://{addr}/.well-known/jwks.json"), state)
+}
+
+#[tokio::test]
+async fn revoked_kid_is_rejected_after_successful_ttl_refresh() {
+    let (enc1, pub1) = make_keypair();
+    let (enc2, pub2) = make_keypair();
+    let (url, state) = start_mock_jwks(jwks_body(&[("key-1", &pub1)])).await;
+
+    let verifier = JwksTokenVerifier::new(
+        url,
+        "rivendell-forge-identity".to_string(),
+        "rivendell-forge".to_string(),
+        Duration::from_millis(30),
+        Duration::from_millis(15),
+    )
+    .unwrap();
+
+    let sub = Uuid::new_v4().to_string();
+    let t1 = sign_jwt(
+        &enc1,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+    let t2 = sign_jwt(
+        &enc2,
+        Some("key-2"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+
+    assert!(verifier.verify(&t1).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 1);
+
+    // Revoke key-1 by removing it from the JWKS response and publishing only key-2.
+    *state.body.write().unwrap() = jwks_body(&[("key-2", &pub2)]);
+    tokio::time::sleep(Duration::from_millis(35)).await;
+
+    // After successful TTL refresh, revoked key-1 MUST be rejected (no stale fallback).
+    assert!(matches!(
+        verifier.verify(&t1).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    assert_eq!(state.requests.load(Ordering::SeqCst), 2);
+
+    // Newly published key-2 is already cached from that refresh.
+    assert!(verifier.verify(&t2).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn failed_ttl_refresh_falls_back_to_cached_key_and_throttles_retries() {
+    let (enc1, pub1) = make_keypair();
+    let (_enc2, pub2) = make_keypair();
+    let (url, state) = start_mock_jwks(jwks_body(&[("key-1", &pub1)])).await;
+
+    let verifier = JwksTokenVerifier::new(
+        url,
+        "rivendell-forge-identity".to_string(),
+        "rivendell-forge".to_string(),
+        Duration::from_millis(25),
+        Duration::from_millis(60),
+    )
+    .unwrap();
+
+    let sub = Uuid::new_v4().to_string();
+    let t1 = sign_jwt(
+        &enc1,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+
+    assert!(verifier.verify(&t1).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 1);
+
+    // Simulate identity outage after both TTL and min_refresh_interval elapse.
+    *state.status.write().unwrap() = StatusCode::INTERNAL_SERVER_ERROR;
+    tokio::time::sleep(Duration::from_millis(65)).await;
+
+    // First expired call attempts refresh, fails, and falls back to cached key.
+    assert!(verifier.verify(&t1).await.is_ok());
+    assert_eq!(state.requests.load(Ordering::SeqCst), 2);
+
+    // Subsequent calls within min_refresh_interval stay throttled and do not hit HTTP.
+    for _ in 0..5 {
+        assert!(verifier.verify(&t1).await.is_ok());
+    }
+    assert_eq!(state.requests.load(Ordering::SeqCst), 2);
+
+    // Once identity recovers (with key-1 revoked) and min_refresh_interval elapses,
+    // refresh succeeds and rejects key-1.
+    *state.status.write().unwrap() = StatusCode::OK;
+    *state.body.write().unwrap() = jwks_body(&[("key-2", &pub2)]);
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    assert!(matches!(
+        verifier.verify(&t1).await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    assert_eq!(state.requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn concurrent_unknown_kid_and_expired_ttl_coalesce_into_single_fetch() {
+    let (enc1, pub1) = make_keypair();
+    let (enc2, pub2) = make_keypair();
+    let (url, state) =
+        start_delayed_mock_jwks(jwks_body(&[("key-1", &pub1)]), Duration::from_millis(25)).await;
+
+    let verifier = Arc::new(
+        JwksTokenVerifier::new(
+            url,
+            "rivendell-forge-identity".to_string(),
+            "rivendell-forge".to_string(),
+            Duration::from_millis(35),
+            Duration::from_millis(25),
+        )
+        .unwrap(),
+    );
+
+    let sub = Uuid::new_v4().to_string();
+    let t1 = sign_jwt(
+        &enc1,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+    let t2 = sign_jwt(
+        &enc2,
+        Some("key-2"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+
+    // 1. Cold cache: 10 concurrent calls coalesce into 1 HTTP fetch.
+    let futs: Vec<_> = (0..10).map(|_| verifier.verify(&t1)).collect();
+    for res in futures::future::join_all(futs).await {
+        assert!(res.is_ok());
+    }
+    assert_eq!(state.requests.load(Ordering::SeqCst), 1);
+
+    // 2. Unknown kid: 10 concurrent calls after min_refresh_interval coalesce into 1 fetch.
+    *state.body.write().unwrap() = jwks_body(&[("key-1", &pub1), ("key-2", &pub2)]);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let futs: Vec<_> = (0..10).map(|_| verifier.verify(&t2)).collect();
+    for res in futures::future::join_all(futs).await {
+        assert!(res.is_ok());
+    }
+    assert_eq!(state.requests.load(Ordering::SeqCst), 2);
+
+    // 3. Expired TTL: 10 concurrent calls coalesce into 1 fetch.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let futs: Vec<_> = (0..10).map(|_| verifier.verify(&t1)).collect();
+    for res in futures::future::join_all(futs).await {
+        assert!(res.is_ok());
+    }
+    assert_eq!(state.requests.load(Ordering::SeqCst), 3);
+
+    // 4. Expired TTL with revoked key-1: 10 concurrent calls coalesce into 1 fetch and all reject.
+    *state.body.write().unwrap() = jwks_body(&[("key-2", &pub2)]);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let futs: Vec<_> = (0..10).map(|_| verifier.verify(&t1)).collect();
+    for res in futures::future::join_all(futs).await {
+        assert!(matches!(res, Err(DomainError::Unauthorized(_))));
+    }
+    assert_eq!(state.requests.load(Ordering::SeqCst), 4);
+}

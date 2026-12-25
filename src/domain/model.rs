@@ -228,7 +228,7 @@ impl ProfilePatch {
 
         if let Some(ref name) = self.display_name {
             let trimmed = name.trim();
-            if trimmed.is_empty() || trimmed.len() > 120 {
+            if trimmed.is_empty() || trimmed.chars().count() > 120 {
                 return Err(DomainError::Validation(
                     "display_name must be between 1 and 120 characters".to_string(),
                 ));

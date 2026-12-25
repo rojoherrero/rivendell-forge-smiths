@@ -11,6 +11,23 @@ use crate::domain::events::{EventContext, InboundIdentityEvent, OutboundSmithEve
 use crate::domain::model::{rank_from_worker_roles, Availability, Rank, Role, Smith};
 use crate::domain::ports::{SmithTx, UnitOfWork};
 
+struct EventExecContext {
+    event_id: Uuid,
+    correlation_id: String,
+    now: DateTime<Utc>,
+}
+
+impl EventExecContext {
+    fn child_event_ctx(&self) -> EventContext {
+        EventContext {
+            event_id: Uuid::now_v7(),
+            correlation_id: self.correlation_id.clone(),
+            causation_id: self.event_id.to_string(),
+            occurred_at: self.now,
+        }
+    }
+}
+
 pub struct IdentitySyncService {
     uow: Arc<dyn UnitOfWork>,
 }
@@ -23,16 +40,20 @@ impl IdentitySyncService {
     /// Handles an inbound event from `FORGE_IDENTITY` with transactional `processed_events` deduplication.
     /// Returns `Ok(true)` if the event was newly processed, `Ok(false)` if it was a duplicate.
     pub async fn handle_event(&self, event: InboundIdentityEvent) -> Result<bool, DomainError> {
-        let now = Utc::now();
-        let event_id = event.ctx().event_id;
+        let exec = EventExecContext {
+            event_id: event.ctx().event_id,
+            correlation_id: event.ctx().correlation_id.clone(),
+            now: Utc::now(),
+        };
         let event_type = event.event_type();
-        let correlation_id = event.ctx().correlation_id.clone();
 
         let mut tx = self.uow.begin_tx().await?;
 
-        let newly_inserted = tx.mark_event_processed(event_id, event_type, now).await?;
+        let newly_inserted = tx
+            .mark_event_processed(exec.event_id, event_type, exec.now)
+            .await?;
         if !newly_inserted {
-            tracing::debug!(%event_id, event_type, "skipping already processed identity event");
+            tracing::debug!(event_id = %exec.event_id, event_type, "skipping already processed identity event");
             return Ok(false);
         }
 
@@ -44,48 +65,18 @@ impl IdentitySyncService {
                 roles,
                 ..
             } => {
-                handle_created(
-                    tx.as_mut(),
-                    identity_id,
-                    email,
-                    display_name,
-                    &roles,
-                    event_id,
-                    correlation_id,
-                    now,
-                )
-                .await?
+                handle_created(tx.as_mut(), identity_id, email, display_name, &roles, &exec).await?
             }
             InboundIdentityEvent::RolesUpdated {
                 identity_id,
                 current_roles,
                 ..
-            } => {
-                handle_roles_updated(
-                    tx.as_mut(),
-                    identity_id,
-                    &current_roles,
-                    event_id,
-                    correlation_id,
-                    now,
-                )
-                .await?
-            }
+            } => handle_roles_updated(tx.as_mut(), identity_id, &current_roles, &exec).await?,
             InboundIdentityEvent::Deactivated {
                 identity_id,
                 reason,
                 ..
-            } => {
-                handle_deactivated(
-                    tx.as_mut(),
-                    identity_id,
-                    reason,
-                    event_id,
-                    correlation_id,
-                    now,
-                )
-                .await?
-            }
+            } => handle_deactivated(tx.as_mut(), identity_id, reason, &exec).await?,
         };
 
         if let Some(event_to_publish) = outbound {
@@ -94,19 +85,6 @@ impl IdentitySyncService {
 
         tx.commit().await?;
         Ok(true)
-    }
-}
-
-fn child_event_ctx(
-    correlation_id: String,
-    causation_event_id: Uuid,
-    occurred_at: DateTime<Utc>,
-) -> EventContext {
-    EventContext {
-        event_id: Uuid::now_v7(),
-        correlation_id,
-        causation_id: causation_event_id.to_string(),
-        occurred_at,
     }
 }
 
@@ -132,16 +110,13 @@ fn new_active_smith(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_created(
     tx: &mut dyn SmithTx,
     identity_id: Uuid,
     email: String,
     display_name: String,
     roles: &[Role],
-    event_id: Uuid,
-    correlation_id: String,
-    now: DateTime<Utc>,
+    exec: &EventExecContext,
 ) -> Result<Option<OutboundSmithEvent>, DomainError> {
     let Some(rank) = rank_from_worker_roles(roles) else {
         return Ok(None);
@@ -157,16 +132,16 @@ async fn handle_created(
             if existing.availability == Availability::Unavailable {
                 existing.availability = Availability::Available;
             }
-            existing.updated_at = now;
+            existing.updated_at = exec.now;
             existing
         }
-        None => new_active_smith(identity_id, email, display_name, rank, now),
+        None => new_active_smith(identity_id, email, display_name, rank, exec.now),
     };
 
     tx.upsert_smith(&smith).await?;
 
     Ok(Some(OutboundSmithEvent::Onboarded {
-        ctx: child_event_ctx(correlation_id, event_id, now),
+        ctx: exec.child_event_ctx(),
         identity_id: smith.identity_id,
         display_name: smith.display_name,
         rank: smith.rank,
@@ -178,27 +153,15 @@ async fn handle_roles_updated(
     tx: &mut dyn SmithTx,
     identity_id: Uuid,
     current_roles: &[Role],
-    event_id: Uuid,
-    correlation_id: String,
-    now: DateTime<Utc>,
+    exec: &EventExecContext,
 ) -> Result<Option<OutboundSmithEvent>, DomainError> {
     let target_rank = rank_from_worker_roles(current_roles);
     let has_master = current_roles.contains(&Role::MasterSmith);
 
     match (tx.find_by_id(identity_id).await?, target_rank) {
-        (Some(smith), Some(_)) => {
-            sync_existing_worker(tx, smith, has_master, event_id, correlation_id, now).await
-        }
+        (Some(smith), Some(_)) => sync_existing_worker(tx, smith, has_master, exec).await,
         (Some(smith), None) => {
-            deactivate_smith(
-                tx,
-                smith,
-                "worker_roles_removed".to_string(),
-                event_id,
-                correlation_id,
-                now,
-            )
-            .await
+            deactivate_smith(tx, smith, "worker_roles_removed".to_string(), exec).await
         }
         (None, Some(rank)) => {
             let short_id: String = identity_id.simple().to_string().chars().take(8).collect();
@@ -207,12 +170,12 @@ async fn handle_roles_updated(
                 String::new(),
                 format!("Smith {short_id}"),
                 rank,
-                now,
+                exec.now,
             );
             tx.upsert_smith(&smith).await?;
 
             Ok(Some(OutboundSmithEvent::Onboarded {
-                ctx: child_event_ctx(correlation_id, event_id, now),
+                ctx: exec.child_event_ctx(),
                 identity_id: smith.identity_id,
                 display_name: smith.display_name,
                 rank: smith.rank,
@@ -227,9 +190,7 @@ async fn sync_existing_worker(
     tx: &mut dyn SmithTx,
     mut smith: Smith,
     has_master: bool,
-    event_id: Uuid,
-    correlation_id: String,
-    now: DateTime<Utc>,
+    exec: &EventExecContext,
 ) -> Result<Option<OutboundSmithEvent>, DomainError> {
     let mut changed = false;
     if !smith.active {
@@ -253,11 +214,11 @@ async fn sync_existing_worker(
         return Ok(None);
     }
 
-    smith.updated_at = now;
+    smith.updated_at = exec.now;
     tx.upsert_smith(&smith).await?;
 
     Ok(Some(OutboundSmithEvent::ProfileUpdated {
-        ctx: child_event_ctx(correlation_id, event_id, now),
+        ctx: exec.child_event_ctx(),
         identity_id: smith.identity_id,
         display_name: smith.display_name,
         rank: smith.rank,
@@ -270,23 +231,19 @@ async fn handle_deactivated(
     tx: &mut dyn SmithTx,
     identity_id: Uuid,
     reason: String,
-    event_id: Uuid,
-    correlation_id: String,
-    now: DateTime<Utc>,
+    exec: &EventExecContext,
 ) -> Result<Option<OutboundSmithEvent>, DomainError> {
     let Some(smith) = tx.find_by_id(identity_id).await? else {
         return Ok(None);
     };
-    deactivate_smith(tx, smith, reason, event_id, correlation_id, now).await
+    deactivate_smith(tx, smith, reason, exec).await
 }
 
 async fn deactivate_smith(
     tx: &mut dyn SmithTx,
     mut smith: Smith,
     reason: String,
-    event_id: Uuid,
-    correlation_id: String,
-    now: DateTime<Utc>,
+    exec: &EventExecContext,
 ) -> Result<Option<OutboundSmithEvent>, DomainError> {
     if !smith.active {
         return Ok(None);
@@ -294,12 +251,12 @@ async fn deactivate_smith(
 
     smith.active = false;
     smith.availability = Availability::Unavailable;
-    smith.deactivated_at = Some(now);
-    smith.updated_at = now;
+    smith.deactivated_at = Some(exec.now);
+    smith.updated_at = exec.now;
     tx.upsert_smith(&smith).await?;
 
     Ok(Some(OutboundSmithEvent::Deactivated {
-        ctx: child_event_ctx(correlation_id, event_id, now),
+        ctx: exec.child_event_ctx(),
         identity_id: smith.identity_id,
         reason,
     }))

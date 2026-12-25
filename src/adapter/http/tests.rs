@@ -819,3 +819,55 @@ async fn http_tracing_middleware_extracts_w3c_context_skips_probes_and_marks_5xx
 
     let _ = provider.shutdown();
 }
+
+#[tokio::test]
+async fn list_smiths_returns_uniform_api_error_json_on_query_rejection() {
+    let uow = Arc::new(InMemoryUnitOfWork::default());
+    let app = build_test_app(
+        uow,
+        Claims {
+            identity_id: Uuid::new_v4(),
+            email: "steward@rivendell.elf".to_string(),
+            roles: vec![Role::Steward],
+        },
+    );
+
+    for (uri, req_id) in [
+        ("/v1/smiths?limit=abc", "req-bad-limit-1"),
+        ("/v1/smiths?offset=notanumber", "req-bad-offset-2"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", "Bearer valid")
+                    .header("x-request-id", req_id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {uri}"
+        );
+        let content_type = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            content_type.starts_with("application/json"),
+            "expected JSON content-type for {uri}, got {content_type}"
+        );
+        let body = read_json(res).await;
+        assert_eq!(body["code"], "bad_request");
+        assert!(
+            !body["message"].as_str().unwrap_or_default().is_empty(),
+            "expected non-empty error message for {uri}"
+        );
+        assert_eq!(body["request_id"], req_id);
+    }
+}

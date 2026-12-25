@@ -94,3 +94,37 @@ Chronological record of completed slices, refactors, verification results, and m
 - **Max modified/new non-test file:** **299 LOC** (`src/observability/tracer.rs`, ≤ 350 LOC; zero OTel imports in `src/domain/` or `src/app/`; verified zero OpenSSL/`aws-lc`/`tonic` via `cargo tree`).
 - **Integration (Vault-free & LGTM-free):** `make test-integration` passed **2/2** in `0.64s` against ephemeral `infra/compose.test.yml`.
 - **Full-stack E2E (`infra/up.sh --observability` & default no-op):** Verified unified Tempo trace (`rivendell-forge-gateway` → `rivendell-forge-identity` → `rivendell-forge-smiths` `forge.identity.v1.created process` + `forge.smiths.v1.onboarded publish`), correlated Loki OTLP logs, matching `trace_id`/`span_id` in `infra/logs/smiths-2026-12-20.log`, `lgtm_data` persistence across restarts, and zero OTLP errors in default no-op mode.
+
+---
+
+## 2026-12-25 — Slice 10 Wave 1: JWKS Hardening, Outbox Resilience, Uniform Error JSON & Hygiene
+
+### Summary of Changes
+- **H3 — `JwksKeyStore` Revoked-Key Rejection & Single-Flight Refresh (`src/adapter/jwks/cache.rs`, `tests.rs`):**
+  - Added `refresh_lock: tokio::sync::Mutex<()>` and `last_attempt: Option<Instant>` on `KeyCache` with double-checked locking across `get_key`, `refresh`, and `try_refresh_after_signature_mismatch`.
+  - Removed stale `.or(Some(key))` fallback after a **successful** TTL-expired refresh so revoked/rotated-out `kid`s return `Ok(None)` (`401 Unauthorized`); preserved cached-key fallback strictly on refresh errors with `min_refresh_interval` retry throttling.
+  - Added 3 unit regression tests covering revoked-`kid` rejection, failed-refresh fallback & throttling, and concurrent unknown-`kid` / expired-TTL single-flight coalescing.
+- **Outbox Relay Shutdown & Outage Short-Circuit (`src/adapter/postgres/outbox/relay.rs`, `tests.rs`):**
+  - Added `process_batch_with_shutdown(&self, shutdown_rx: &watch::Receiver<bool>)` (keeping `process_batch()` as a thin helper) and checked `*shutdown_rx.borrow()` before each record in the batch loop so `SIGTERM` commits already-processed records and exits promptly.
+  - Short-circuited remaining records in a batch (and stopped `drain` loop) on publish transport or timeout failure after calling `mark_failed`, preventing `batch_size * publish_timeout` stalls during NATS outages.
+  - Added unit tests for mid-batch shutdown commit and transport/timeout batch short-circuit; updated OTel error-span test to exercise both transport-error and timeout branches explicitly.
+- **Uniform `ApiError` JSON on Query Rejection (`src/adapter/http/handlers.rs`, `tests.rs`):**
+  - Switched `list_smiths` extractor to `Result<Query<ListSmithsQuery>, QueryRejection>`, mapping rejections to `ApiError::new(DomainError::Validation(rejection.body_text()), req_id)` (`400` `{code, message, request_id}` JSON), with unit tests for `?limit=abc` and `?offset=notanumber`.
+- **Domain, App, Adapter & Dependency Hygiene:**
+  - `src/domain/model.rs` & `tests.rs`: Switched `display_name` max-length validation from byte length to Unicode scalar count (`trimmed.chars().count() > 120`) with multi-byte UTF-8 unit tests (120 chars accepted, 121 rejected).
+  - `src/app/identity_sync/mod.rs`: Introduced internal `EventExecContext` struct, dropping `#[allow(clippy::too_many_arguments)]` and trimming the file from 306 → 263 LOC.
+  - `src/adapter/nats/consumer/mod.rs`: Logged `tracing::warn!` on `AckKind::Nak` and `AckKind::Term` failures instead of discarding errors.
+  - `Cargo.toml`: Moved `tower` from `[dependencies]` to `[dev-dependencies]`.
+  - `src/observability/otlp_logs.rs`: Updated stale `aspire-dashboard:18890` doc comment to `otel-lgtm:4318`.
+- **Consumer DIP & Coverage Hardening (`src/adapter/nats/consumer/{mod,jetstream,tests}.rs`, `observability/tests.rs`, `outbox/tests.rs`, `Makefile`):**
+  - Extracted internal DIP traits (`PullConsumerClient`, `PullMessageStream`, `PullMessage`) in `adapter/nats/consumer/mod.rs` with concrete `JetStreamPullClient` in `jetstream.rs` (108 LOC), enabling fast deterministic unit tests of stream-missing backoff retries, bind/open error retries, `Ack`/`Nak`/`Term` error logging, stream EOF/error reconnection, and graceful shutdown.
+  - Added unit tests for `processor.rs` missing `original_msg_id`/`correlation_id` span fallback, `ReqwestOtlpHttpClient` response forwarding & >4 MiB `ResponseBodyTooLarge` rejection, `build_tracing_subscriber` with `LOG_DIR` + OTLP shutdown, and `OutboxRelay::run` notify/poll/error/shutdown loop.
+  - Added `cargo llvm-cov clean --workspace` to `Makefile` `coverage` target to eliminate stale `.profraw` skew.
+- **Local Repo Docs (`README.md`, `AGENTS.md`):**
+  - Updated `README.md` Mermaid architecture diagram (`outbox_events`, `OutboxRelay`, `FORGE_DLQ`) and added ADR 0011 & ADR 0012 links; refreshed `AGENTS.md` Module Layout (`src/config/`, `src/observability/`, `src/adapter/http/tracing_mw.rs`, `src/adapter/jwks/cache.rs`).
+
+### Metrics & Verification
+- **Formatting & lint:** `cargo fmt --check` clean (0 diffs); `cargo clippy --all-targets -- -D warnings` clean (0 warnings).
+- **Unit tests:** **81/81** passing (`80 lib + 1 bin`, +12 new unit tests).
+- **Max non-test, non-generated file LOC:** **325 LOC** (`src/adapter/nats/consumer/mod.rs`, ≤ 350 LOC); hexagonal boundary check clean; zero OpenSSL / `libpq` / `aws-lc`.
+- **Coverage, Integration & OCI Build:** `make coverage` **87.1%** pure prod lines (up from 81.0%, exceeding the ≥ 85% platform floor); `make test-integration` **2/2** passed in `0.60s` against ephemeral `infra/compose.test.yml`; `make build-image` **9.85 MB** `distroless/static-debian12:nonroot` OCI image verified.

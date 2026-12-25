@@ -1,4 +1,4 @@
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
@@ -46,9 +46,15 @@ pub async fn readyz(
 pub async fn list_smiths(
     State(state): State<AppState>,
     auth: AuthUser,
-    Query(query): Query<ListSmithsQuery>,
+    query: Result<Query<ListSmithsQuery>, QueryRejection>,
 ) -> Result<Json<SmithPage>, ApiError> {
     let req_id = Some(auth.request_id.clone());
+    let Query(query) = query.map_err(|rejection| {
+        ApiError::new(
+            DomainError::Validation(rejection.body_text()),
+            req_id.clone(),
+        )
+    })?;
     let filter = query.into_filter(&req_id)?;
 
     let page = state

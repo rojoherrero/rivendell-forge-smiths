@@ -532,11 +532,25 @@ async fn relay_reconstructs_parent_context_and_emits_producer_span() {
 
     let err_relay = OutboxRelay::with_store(
         Arc::new(FakeStore {
-            rows: err_rows,
+            rows: Arc::clone(&err_rows),
             fail_claim: false,
         }),
         Arc::new(FakePublisher {
             fail_ids: Mutex::new(HashSet::from([ev_fail])),
+            delay: Duration::ZERO,
+            published: Mutex::new(Vec::new()),
+        }),
+        Arc::new(Notify::new()),
+        OutboxRelayConfig::default(),
+    );
+
+    let timeout_relay = OutboxRelay::with_store(
+        Arc::new(FakeStore {
+            rows: err_rows,
+            fail_claim: false,
+        }),
+        Arc::new(FakePublisher {
+            fail_ids: Mutex::new(HashSet::new()),
             delay: Duration::from_millis(50),
             published: Mutex::new(Vec::new()),
         }),
@@ -547,12 +561,17 @@ async fn relay_reconstructs_parent_context_and_emits_producer_span() {
         },
     );
 
-    let err_count = err_relay
-        .process_batch()
-        .with_subscriber(err_sub)
-        .await
-        .unwrap();
-    assert_eq!(err_count, 2);
+    let (err_count, timeout_count) = async {
+        // Record 1 fails with transport error and short-circuits record 2 in this batch.
+        let err_count = err_relay.process_batch().await.unwrap();
+        // Record 2 is claimed in the next batch and hits publish timeout.
+        let timeout_count = timeout_relay.process_batch().await.unwrap();
+        (err_count, timeout_count)
+    }
+    .with_subscriber(err_sub)
+    .await;
+    assert_eq!(err_count, 1);
+    assert_eq!(timeout_count, 1);
 
     let err_spans = err_exporter.get_finished_spans().unwrap();
     assert_eq!(err_spans.len(), 2);
@@ -578,4 +597,280 @@ async fn relay_reconstructs_parent_context_and_emits_producer_span() {
 
     let _ = err_provider.shutdown();
     let _ = provider.shutdown();
+}
+
+struct ShutdownTriggerPublisher {
+    shutdown_tx: watch::Sender<bool>,
+    published: Mutex<Vec<Uuid>>,
+}
+
+#[async_trait]
+impl RawEventPublisher for ShutdownTriggerPublisher {
+    async fn publish_raw(
+        &self,
+        _subject: &str,
+        event_id: Uuid,
+        _correlation_id: &str,
+        _payload: Vec<u8>,
+    ) -> Result<(), DomainError> {
+        self.published.lock().unwrap().push(event_id);
+        let _ = self.shutdown_tx.send(true);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn relay_stops_mid_batch_on_shutdown_and_commits_completed_records() {
+    let now = Utc::now();
+    let (ev1, ev2, ev3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let rows = Arc::new(Mutex::new(
+        [(1, ev1), (2, ev2), (3, ev3)]
+            .into_iter()
+            .map(|(id, event_id)| FakeRow {
+                rec: OutboxRecord {
+                    id,
+                    event_id,
+                    subject: "forge.smiths.v1.onboarded".to_string(),
+                    correlation_id: format!("c-sd-{id}"),
+                    payload: vec![id as u8],
+                    traceparent: String::new(),
+                    tracestate: String::new(),
+                    attempts: 0,
+                },
+                published_at: None,
+                last_error: None,
+                next_attempt_at: now - chrono::Duration::seconds(1),
+            })
+            .collect::<Vec<_>>(),
+    ));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let publisher = Arc::new(ShutdownTriggerPublisher {
+        shutdown_tx,
+        published: Mutex::new(Vec::new()),
+    });
+    let relay = OutboxRelay::with_store(
+        Arc::new(FakeStore {
+            rows: Arc::clone(&rows),
+            fail_claim: false,
+        }),
+        publisher.clone(),
+        Arc::new(Notify::new()),
+        OutboxRelayConfig::default(),
+    );
+
+    let processed = relay
+        .process_batch_with_shutdown(&shutdown_rx)
+        .await
+        .unwrap();
+    assert_eq!(processed, 1);
+    assert_eq!(publisher.published.lock().unwrap().as_slice(), &[ev1]);
+
+    let guard = rows.lock().unwrap();
+    assert!(guard[0].published_at.is_some());
+    assert!(guard[1].published_at.is_none());
+    assert_eq!(guard[1].rec.attempts, 0);
+    assert!(guard[2].published_at.is_none());
+    assert_eq!(guard[2].rec.attempts, 0);
+}
+
+#[tokio::test]
+async fn relay_short_circuits_remaining_batch_on_transport_error_and_timeout() {
+    let now = Utc::now();
+
+    // 1. Transport error on record 1 short-circuits records 2 & 3.
+    let (ev1, ev2, ev3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let rows = Arc::new(Mutex::new(
+        [(1, ev1), (2, ev2), (3, ev3)]
+            .into_iter()
+            .map(|(id, event_id)| FakeRow {
+                rec: OutboxRecord {
+                    id,
+                    event_id,
+                    subject: "forge.smiths.v1.onboarded".to_string(),
+                    correlation_id: format!("c-sc-{id}"),
+                    payload: vec![id as u8],
+                    traceparent: String::new(),
+                    tracestate: String::new(),
+                    attempts: 0,
+                },
+                published_at: None,
+                last_error: None,
+                next_attempt_at: now - chrono::Duration::seconds(1),
+            })
+            .collect::<Vec<_>>(),
+    ));
+
+    let publisher = Arc::new(FakePublisher {
+        fail_ids: Mutex::new(HashSet::from([ev1])),
+        delay: Duration::ZERO,
+        published: Mutex::new(Vec::new()),
+    });
+    let relay = OutboxRelay::with_store(
+        Arc::new(FakeStore {
+            rows: Arc::clone(&rows),
+            fail_claim: false,
+        }),
+        publisher.clone(),
+        Arc::new(Notify::new()),
+        OutboxRelayConfig::default(),
+    );
+
+    assert_eq!(relay.process_batch().await.unwrap(), 1);
+    assert!(publisher.published.lock().unwrap().is_empty());
+    {
+        let guard = rows.lock().unwrap();
+        assert!(guard[0].published_at.is_none());
+        assert_eq!(guard[0].rec.attempts, 1);
+        assert!(guard[0].last_error.is_some());
+        assert_eq!(guard[1].rec.attempts, 0);
+        assert!(guard[1].published_at.is_none());
+        assert_eq!(guard[2].rec.attempts, 0);
+        assert!(guard[2].published_at.is_none());
+    }
+
+    // 2. Publish timeout on record 1 short-circuits records 2 & 3 immediately.
+    let (t1, t2, t3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let timeout_rows = Arc::new(Mutex::new(
+        [(10, t1), (11, t2), (12, t3)]
+            .into_iter()
+            .map(|(id, event_id)| FakeRow {
+                rec: OutboxRecord {
+                    id,
+                    event_id,
+                    subject: "forge.smiths.v1.onboarded".to_string(),
+                    correlation_id: format!("c-to-{id}"),
+                    payload: vec![1],
+                    traceparent: String::new(),
+                    tracestate: String::new(),
+                    attempts: 0,
+                },
+                published_at: None,
+                last_error: None,
+                next_attempt_at: now - chrono::Duration::seconds(1),
+            })
+            .collect::<Vec<_>>(),
+    ));
+
+    let timeout_publisher = Arc::new(FakePublisher {
+        fail_ids: Mutex::new(HashSet::new()),
+        delay: Duration::from_millis(80),
+        published: Mutex::new(Vec::new()),
+    });
+    let timeout_relay = OutboxRelay::with_store(
+        Arc::new(FakeStore {
+            rows: Arc::clone(&timeout_rows),
+            fail_claim: false,
+        }),
+        timeout_publisher.clone(),
+        Arc::new(Notify::new()),
+        OutboxRelayConfig {
+            publish_timeout: Duration::from_millis(15),
+            ..OutboxRelayConfig::default()
+        },
+    );
+
+    assert_eq!(timeout_relay.process_batch().await.unwrap(), 1);
+    let guard = timeout_rows.lock().unwrap();
+    assert_eq!(guard[0].rec.attempts, 1);
+    assert!(guard[0]
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("publish timeout"));
+    assert_eq!(guard[1].rec.attempts, 0);
+    assert_eq!(guard[2].rec.attempts, 0);
+}
+
+#[tokio::test]
+async fn relay_run_loop_handles_notify_poll_claim_error_and_graceful_shutdown() {
+    let now = Utc::now();
+    let ev1 = Uuid::new_v4();
+    let rows = Arc::new(Mutex::new(vec![FakeRow {
+        rec: OutboxRecord {
+            id: 90,
+            event_id: ev1,
+            subject: "forge.smiths.v1.onboarded".to_string(),
+            correlation_id: "corr-run".to_string(),
+            payload: vec![7],
+            traceparent: String::new(),
+            tracestate: String::new(),
+            attempts: 0,
+        },
+        published_at: None,
+        last_error: None,
+        next_attempt_at: now - chrono::Duration::seconds(1),
+    }]));
+
+    let publisher = Arc::new(FakePublisher {
+        fail_ids: Mutex::new(HashSet::new()),
+        delay: Duration::ZERO,
+        published: Mutex::new(Vec::new()),
+    });
+    let notify = Arc::new(Notify::new());
+    let relay = OutboxRelay::with_store(
+        Arc::new(FakeStore {
+            rows: Arc::clone(&rows),
+            fail_claim: false,
+        }),
+        publisher.clone(),
+        notify.clone(),
+        OutboxRelayConfig {
+            poll_interval: Duration::from_millis(15),
+            batch_size: 1,
+            ..OutboxRelayConfig::default()
+        },
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(relay.run(shutdown_rx));
+
+    // Enqueue a second row and trigger notify_one + periodic tick
+    let ev2 = Uuid::new_v4();
+    rows.lock().unwrap().push(FakeRow {
+        rec: OutboxRecord {
+            id: 91,
+            event_id: ev2,
+            subject: "forge.smiths.v1.updated".to_string(),
+            correlation_id: "corr-run-2".to_string(),
+            payload: vec![8],
+            traceparent: String::new(),
+            tracestate: String::new(),
+            attempts: 0,
+        },
+        published_at: None,
+        last_error: None,
+        next_attempt_at: now - chrono::Duration::seconds(1),
+    });
+    notify.notify_one();
+
+    for _ in 0..50 {
+        if publisher.published.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = shutdown_tx.send(true);
+    handle.await.unwrap();
+
+    assert_eq!(publisher.published.lock().unwrap().len(), 2);
+
+    // Also verify claim_pending error inside drain is logged without panicking
+    let err_relay = OutboxRelay::with_store(
+        Arc::new(FakeStore {
+            rows: Arc::new(Mutex::new(Vec::new())),
+            fail_claim: true,
+        }),
+        publisher,
+        Arc::new(Notify::new()),
+        OutboxRelayConfig {
+            poll_interval: Duration::from_millis(10),
+            ..OutboxRelayConfig::default()
+        },
+    );
+    let (err_tx, err_rx) = watch::channel(false);
+    let err_handle = tokio::spawn(err_relay.run(err_rx));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = err_tx.send(true);
+    err_handle.await.unwrap();
 }

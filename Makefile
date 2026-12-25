@@ -25,6 +25,7 @@ test:
 
 coverage:
 	rm -rf coverage && mkdir -p coverage
+	cargo llvm-cov clean --workspace
 	cargo llvm-cov --no-report --lib --bins
 	cargo llvm-cov report --ignore-filename-regex '$(COVERAGE_IGNORE)'
 	cargo llvm-cov report --ignore-filename-regex '$(COVERAGE_IGNORE)' --lcov --output-path coverage/lcov.info

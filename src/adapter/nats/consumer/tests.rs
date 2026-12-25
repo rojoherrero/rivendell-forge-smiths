@@ -526,3 +526,290 @@ async fn consumer_creates_child_of_span_from_nats_w3c_headers_and_propagates_to_
     let _ = err_provider.shutdown();
     let _ = provider.shutdown();
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FakeAck {
+    Ack,
+    Nak(Duration),
+    Term,
+}
+
+struct FakePullMessage {
+    subject: String,
+    payload: Vec<u8>,
+    headers: Option<async_nats::HeaderMap>,
+    delivery_count: i64,
+    fail_ack: bool,
+    recorded: Arc<Mutex<Vec<FakeAck>>>,
+}
+
+#[async_trait]
+impl PullMessage for FakePullMessage {
+    fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    fn headers(&self) -> Option<&async_nats::HeaderMap> {
+        self.headers.as_ref()
+    }
+
+    fn delivery_count(&self) -> i64 {
+        self.delivery_count
+    }
+
+    async fn ack(&self) -> Result<(), String> {
+        self.recorded.lock().unwrap().push(FakeAck::Ack);
+        if self.fail_ack {
+            Err("ack transport error".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn nak(&self, delay: Duration) -> Result<(), String> {
+        self.recorded.lock().unwrap().push(FakeAck::Nak(delay));
+        if self.fail_ack {
+            Err("nak transport error".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn term(&self) -> Result<(), String> {
+        self.recorded.lock().unwrap().push(FakeAck::Term);
+        if self.fail_ack {
+            Err("term transport error".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct FakeStream {
+    items: std::collections::VecDeque<Result<Box<dyn PullMessage>, String>>,
+    hang_when_empty: bool,
+}
+
+#[async_trait]
+impl PullMessageStream for FakeStream {
+    async fn next_message(&mut self) -> Option<Result<Box<dyn PullMessage>, String>> {
+        if let Some(item) = self.items.pop_front() {
+            return Some(item);
+        }
+        if self.hang_when_empty {
+            std::future::pending::<()>().await;
+        }
+        None
+    }
+}
+
+struct SequenceClient {
+    outcomes: Mutex<std::collections::VecDeque<Result<Box<dyn PullMessageStream>, BindError>>>,
+    shutdown_on_empty: Option<watch::Sender<bool>>,
+}
+
+#[async_trait]
+impl PullConsumerClient for SequenceClient {
+    async fn connect(
+        &self,
+        _stream_name: &str,
+        _consumer_name: &str,
+        _pull_cfg: consumer::pull::Config,
+    ) -> Result<Box<dyn PullMessageStream>, BindError> {
+        if let Some(outcome) = self.outcomes.lock().unwrap().pop_front() {
+            return outcome;
+        }
+        if let Some(tx) = &self.shutdown_on_empty {
+            let _ = tx.send(true);
+        }
+        Err(BindError::StreamMissing("shutdown".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn consumer_retries_connect_processes_ack_nak_term_and_reconnects_until_shutdown() {
+    let acks = Arc::new(Mutex::new(Vec::new()));
+    let valid_payload = sample_identity_created_bytes();
+
+    // Stream 1: valid event (Ack ok), corrupt poison pill (Term ok), then stream error -> reconnect
+    let stream_1 = FakeStream {
+        items: std::collections::VecDeque::from([
+            Ok(Box::new(FakePullMessage {
+                subject: "forge.identity.v1.created".to_string(),
+                payload: valid_payload.clone(),
+                headers: None,
+                delivery_count: 1,
+                fail_ack: false,
+                recorded: Arc::clone(&acks),
+            }) as Box<dyn PullMessage>),
+            Ok(Box::new(FakePullMessage {
+                subject: "forge.identity.v1.created".to_string(),
+                payload: b"not-protobuf".to_vec(),
+                headers: None,
+                delivery_count: 1,
+                fail_ack: false,
+                recorded: Arc::clone(&acks),
+            }) as Box<dyn PullMessage>),
+            Err("simulated pull error".to_string()),
+        ]),
+        hang_when_empty: false,
+    };
+
+    // Stream 2: valid event with failing ack (Ack err logged), then EOF -> reconnect
+    let stream_2 = FakeStream {
+        items: std::collections::VecDeque::from([Ok(Box::new(FakePullMessage {
+            subject: "forge.identity.v1.created".to_string(),
+            payload: valid_payload.clone(),
+            headers: None,
+            delivery_count: 1,
+            fail_ack: true,
+            recorded: Arc::clone(&acks),
+        }) as Box<dyn PullMessage>)]),
+        hang_when_empty: false,
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let client = Arc::new(SequenceClient {
+        outcomes: Mutex::new(std::collections::VecDeque::from([
+            Err(BindError::StreamMissing("not created yet".to_string())),
+            Err(BindError::ConsumerBind("transient bind err".to_string())),
+            Err(BindError::StreamOpen("transient open err".to_string())),
+            Ok(Box::new(stream_1) as Box<dyn PullMessageStream>),
+            Ok(Box::new(stream_2) as Box<dyn PullMessageStream>),
+        ])),
+        shutdown_on_empty: Some(shutdown_tx),
+    });
+
+    let uow = Arc::new(InMemoryUnitOfWork::default());
+    let sync = Arc::new(IdentitySyncService::new(uow));
+    let dlq = Arc::new(RecordingDlq::default());
+
+    run_identity_consumer_with_client(
+        client,
+        test_cfg(),
+        sync,
+        dlq.clone(),
+        shutdown_rx,
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+    )
+    .await;
+
+    assert_eq!(
+        *acks.lock().unwrap(),
+        vec![FakeAck::Ack, FakeAck::Term, FakeAck::Ack]
+    );
+    assert_eq!(dlq.messages.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn consumer_handles_nak_term_ack_errors_and_graceful_shutdown_states() {
+    // 1. Pre-signaled shutdown exits immediately without connecting
+    let (_tx0, rx0) = watch::channel(true);
+    let empty_client = Arc::new(SequenceClient {
+        outcomes: Mutex::new(std::collections::VecDeque::new()),
+        shutdown_on_empty: None,
+    });
+    run_identity_consumer_with_client(
+        empty_client,
+        test_cfg(),
+        Arc::new(StubHandler(Ok(true))),
+        Arc::new(RecordingDlq::default()),
+        rx0,
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+    )
+    .await;
+
+    // 2. Failing handler triggers Nak (with nak error logged); corrupt triggers Term (with term error logged);
+    //    then stream hangs until shutdown_tx fires mid-stream.
+    let acks = Arc::new(Mutex::new(Vec::new()));
+    let valid_payload = sample_identity_created_bytes();
+    let stream = FakeStream {
+        items: std::collections::VecDeque::from([
+            Ok(Box::new(FakePullMessage {
+                subject: "forge.identity.v1.created".to_string(),
+                payload: valid_payload,
+                headers: None,
+                delivery_count: 1,
+                fail_ack: true,
+                recorded: Arc::clone(&acks),
+            }) as Box<dyn PullMessage>),
+            Ok(Box::new(FakePullMessage {
+                subject: "forge.identity.v1.created".to_string(),
+                payload: b"bad-bytes".to_vec(),
+                headers: None,
+                delivery_count: 1,
+                fail_ack: true,
+                recorded: Arc::clone(&acks),
+            }) as Box<dyn PullMessage>),
+        ]),
+        hang_when_empty: true,
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let client = Arc::new(SequenceClient {
+        outcomes: Mutex::new(std::collections::VecDeque::from([Ok(
+            Box::new(stream) as Box<dyn PullMessageStream>
+        )])),
+        shutdown_on_empty: None,
+    });
+
+    let cfg = test_cfg();
+    let expected_delay = cfg.nak_delay;
+    let task = tokio::spawn(run_identity_consumer_with_client(
+        client,
+        cfg,
+        Arc::new(StubHandler(Err(DomainError::Unavailable(
+            "db down".to_string(),
+        )))),
+        Arc::new(RecordingDlq::default()),
+        shutdown_rx,
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+    ));
+
+    // Wait briefly for the 2 queued messages to be processed, then signal mid-stream shutdown.
+    for _ in 0..50 {
+        if acks.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = shutdown_tx.send(true);
+    task.await.unwrap();
+
+    assert_eq!(
+        *acks.lock().unwrap(),
+        vec![FakeAck::Nak(expected_delay), FakeAck::Term]
+    );
+}
+
+#[tokio::test]
+async fn processor_fills_missing_msg_and_correlation_ids_from_decoded_event() {
+    let sync = IdentitySyncService::new(Arc::new(InMemoryUnitOfWork::default()));
+    let dlq = RecordingDlq::default();
+    let cfg = test_cfg();
+    let payload = sample_identity_created_bytes();
+
+    let disp = process_identity_message(
+        IncomingMessage {
+            subject: "forge.identity.v1.created",
+            payload: &payload,
+            original_msg_id: None,
+            correlation_id: Some("   ".to_string()),
+            traceparent: None,
+            tracestate: None,
+            delivery_count: 1,
+        },
+        &cfg,
+        &sync,
+        &dlq,
+    )
+    .await;
+    assert_eq!(disp, MessageDisposition::Ack);
+}
