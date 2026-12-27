@@ -5,7 +5,7 @@ Follow the shared engineering playbook and accepted ADRs in `../rivendell-forge-
 - Slice Spec: `../rivendell-forge-docs/specs/002-smiths-service.md` *(Slice 2)*
 - OpenAPI Contract: `../rivendell-forge-docs/openapi/smiths-v1.yaml` *(Slice 2)*
 - Protobuf Contracts: `../rivendell-forge-docs/proto/`
-- ADRs: `../rivendell-forge-docs/docs/adr/` (especially ADR 0003, ADR 0005, ADR 0007, ADR 0011, ADR 0012)
+- ADRs: `../rivendell-forge-docs/adr/` (especially ADR 0003, ADR 0005, ADR 0007, ADR 0011, ADR 0012)
 
 ## Module Layout
 

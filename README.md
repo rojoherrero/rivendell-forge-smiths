@@ -31,11 +31,11 @@ flowchart LR
   - [OpenAPI v1 (`smiths-v1.yaml`)](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/openapi/smiths-v1.yaml)
   - [Bruno Manual Test Guide (`bruno/smiths-v1`)](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/bruno/README.md)
   - [Protobuf Events (`forge/smiths/v1/events.proto`)](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/proto/forge/smiths/v1/events.proto)
-  - [ADR 0003 — Identity & Smiths Boundary](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0003-auth-and-workforce-boundary.md)
-  - [ADR 0005 — Pragmatic Hexagonal Architecture & Unit of Work](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0005-service-internal-architecture.md)
-  - [ADR 0007 — Rust Service Baseline & Testing](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0007-rust-service-stack-and-testing.md)
-  - [ADR 0011 — Externalized Configuration & Secrets Vault](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0011-config-and-secrets-vault.md)
-  - [ADR 0012 — OpenTelemetry & Distributed Observability](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0012-opentelemetry-and-distributed-observability.md)
+  - [ADR 0003 — Identity & Smiths Boundary](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0003-auth-and-workforce-boundary.md)
+  - [ADR 0005 — Pragmatic Hexagonal Architecture & Unit of Work](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0005-service-internal-architecture.md)
+  - [ADR 0007 — Rust Service Baseline & Testing](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0007-rust-service-stack-and-testing.md)
+  - [ADR 0011 — Externalized Configuration & Secrets Vault](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0011-config-and-secrets-vault.md)
+  - [ADR 0012 — OpenTelemetry & Distributed Observability](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0012-opentelemetry-and-distributed-observability.md)
 
 ## Quick Start (Local)
 
@@ -44,7 +44,7 @@ flowchart LR
    cd ../rivendell-forge-docs/infra
    ./up.sh --reset
    ```
-   *(Or run natively on `:8082` with defaults from `config/default.yaml` and a DB password per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0011-config-and-secrets-vault.md): `DATABASE_PASSWORD=<smiths_db_password> cargo run`.)*
+   *(Or run natively on `:8082` with defaults from `config/default.yaml` and a DB password per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0011-config-and-secrets-vault.md): `DATABASE_PASSWORD=<smiths_db_password> cargo run`.)*
 2. Run manual end-to-end tests using the native **Bruno** collection in `../rivendell-forge-docs/bruno/smiths-v1/` (see the full [Bruno guide](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/bruno/README.md)).
 
 ## Quality Gates & Commands

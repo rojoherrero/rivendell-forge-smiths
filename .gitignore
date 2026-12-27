@@ -5,6 +5,9 @@ mutants/
 mutants.out/
 **/*.rs.bk
 
+# Working documents
+plan/
+
 # Local environment overrides
 .env
 
