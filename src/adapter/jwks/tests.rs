@@ -293,6 +293,7 @@ async fn live_jwks_filters_entries_and_handles_http_and_json_errors() {
     let mixed_body = json!({
         "keys": [
             { "kty": "RSA", "crv": "Ed25519", "alg": "EdDSA", "kid": "rsa-1", "x": pub_b64 },
+            { "kty": "OKP", "crv": "X25519", "alg": "EdDSA", "kid": "wrong-crv", "x": pub_b64 },
             { "kty": "OKP", "crv": "Ed25519", "alg": "RS256", "kid": "wrong-alg", "x": pub_b64 },
             { "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "bad-x", "x": "!!!" },
             { "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "good-1", "x": pub_b64 }
@@ -306,21 +307,42 @@ async fn live_jwks_filters_entries_and_handles_http_and_json_errors() {
         "rivendell-forge-identity".to_string(),
         "rivendell-forge".to_string(),
         Duration::from_secs(60),
-        Duration::from_millis(10),
+        Duration::from_secs(60),
     )
     .unwrap();
 
     verifier.refresh().await.unwrap();
+    let sub = Uuid::new_v4().to_string();
     let token = sign_jwt(
         &enc,
         Some("good-1"),
         "rivendell-forge-identity",
         "rivendell-forge",
-        &Uuid::new_v4().to_string(),
+        &sub,
         &["smith"],
         900,
     );
     assert!(verifier.verify(&token).await.is_ok());
+
+    // Filtered-out JWKs (non-OKP kty, non-Ed25519 crv, non-EdDSA alg, bad x) must not be cached.
+    for rejected_kid in ["rsa-1", "wrong-crv", "wrong-alg", "bad-x"] {
+        let rejected_token = sign_jwt(
+            &enc,
+            Some(rejected_kid),
+            "rivendell-forge-identity",
+            "rivendell-forge",
+            &sub,
+            &["smith"],
+            900,
+        );
+        assert!(
+            matches!(
+                verifier.verify(&rejected_token).await,
+                Err(DomainError::Unauthorized(_))
+            ),
+            "expected filtered kid {rejected_kid:?} to be rejected"
+        );
+    }
 
     // HTTP 500 -> Unavailable
     *state.status.write().unwrap() = StatusCode::INTERNAL_SERVER_ERROR;
@@ -864,4 +886,99 @@ async fn concurrent_unknown_kid_and_expired_ttl_coalesce_into_single_fetch() {
         assert!(matches!(res, Err(DomainError::Unauthorized(_))));
     }
     assert_eq!(state.requests.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn fresh_cached_key_does_not_block_on_in_flight_unknown_kid_refresh() {
+    use tokio::sync::Notify;
+
+    let (enc1, pub1) = make_keypair();
+    let (enc2, _) = make_keypair();
+    let body = jwks_body(&[("key-1", &pub1)]);
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let fetch_started = Arc::new(Notify::new());
+    let allow_finish = Arc::new(Notify::new());
+
+    let req_count_h = Arc::clone(&req_count);
+    let fetch_started_h = Arc::clone(&fetch_started);
+    let allow_finish_h = Arc::clone(&allow_finish);
+    let body_h = body.clone();
+
+    let app = Router::new().route(
+        "/.well-known/jwks.json",
+        get(move || {
+            let count = req_count_h.fetch_add(1, Ordering::SeqCst);
+            let started = Arc::clone(&fetch_started_h);
+            let finish = Arc::clone(&allow_finish_h);
+            let body = body_h.clone();
+            async move {
+                if count >= 1 {
+                    started.notify_one();
+                    finish.notified().await;
+                }
+                (StatusCode::OK, [("content-type", "application/json")], body)
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let verifier = Arc::new(
+        JwksTokenVerifier::new(
+            format!("http://{addr}/.well-known/jwks.json"),
+            "rivendell-forge-identity".to_string(),
+            "rivendell-forge".to_string(),
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+        )
+        .unwrap(),
+    );
+
+    let sub = Uuid::new_v4().to_string();
+    let t_cached = sign_jwt(
+        &enc1,
+        Some("key-1"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+    let t_unknown = sign_jwt(
+        &enc2,
+        Some("unknown-kid"),
+        "rivendell-forge-identity",
+        "rivendell-forge",
+        &sub,
+        &["smith"],
+        900,
+    );
+
+    // 1. Seed cache with key-1 (TTL = 60s, fresh) and let min_refresh_interval elapse.
+    assert!(verifier.verify(&t_cached).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // 2. Start an unknown-kid refresh that acquires refresh_lock and pauses inside HTTP.
+    let v_bg = Arc::clone(&verifier);
+    let bg_task = tokio::spawn(async move { v_bg.verify(&t_unknown).await });
+    tokio::time::timeout(Duration::from_millis(500), fetch_started.notified())
+        .await
+        .expect("unknown-kid refresh should hit JWKS endpoint after min_refresh_interval");
+
+    // 3. While refresh_lock is held, verifying a fresh cached key must return immediately
+    //    via the fast path without blocking on refresh_lock.
+    let fast_res = tokio::time::timeout(Duration::from_millis(100), verifier.verify(&t_cached))
+        .await
+        .expect("fresh cached key must not block on in-flight refresh_lock");
+    assert!(fast_res.is_ok());
+
+    allow_finish.notify_one();
+    assert!(matches!(
+        bg_task.await.unwrap(),
+        Err(DomainError::Unauthorized(_))
+    ));
 }

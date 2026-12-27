@@ -1,6 +1,6 @@
 # `rivendell-forge-smiths` (Rust — Slice 2)
 
-![Rust](https://img.shields.io/badge/Rust-Axum%20%2B%20SQLx-CE422B?logo=rust&logoColor=white) ![Coverage](https://img.shields.io/badge/coverage-87.1%25-brightgreen) ![Interface](https://img.shields.io/badge/interface-REST%20%C2%B7%20NATS%20%C2%B7%20OTel-6E56CF) ![License](https://img.shields.io/badge/license-MIT-blue)
+![Rust](https://img.shields.io/badge/Rust-Axum%20%2B%20SQLx-CE422B?logo=rust&logoColor=white) ![Coverage](https://img.shields.io/badge/coverage-87.1%25-brightgreen) ![Mutation](https://img.shields.io/badge/mutation-100.0%25-brightgreen) ![Interface](https://img.shields.io/badge/interface-REST%20%C2%B7%20NATS%20%C2%B7%20OTel-6E56CF) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 Forge workforce management microservice for **The Forge of Rivendell** — manages smith profiles (craft specialties, forge rank, availability, active status), authenticates callers statelessly via `identity`'s Ed25519 JWKS, and reacts idempotently to identity lifecycle events over NATS JetStream.
 
@@ -55,6 +55,8 @@ make fmt               # cargo fmt --check
 make lint              # cargo clippy --all-targets -- -D warnings
 make test              # Fast unit tests (in-memory fakes)
 make coverage          # Unit coverage report (terminal + coverage/index.html + coverage/lcov.info)
+make mutants           # Mutation testing via cargo-mutants (≥ 85% gate + README badge)
+make mutants-diff      # Fast diff-scoped mutation testing against DIFF_BASE (default: HEAD)
 make test-integration  # End-to-end Postgres + NATS tests (requires Compose infra)
 make build-image       # Build slim static musl + distroless OCI container
 ```

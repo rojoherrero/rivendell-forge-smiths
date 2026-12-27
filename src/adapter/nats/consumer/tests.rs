@@ -813,3 +813,71 @@ async fn processor_fills_missing_msg_and_correlation_ids_from_decoded_event() {
     .await;
     assert_eq!(disp, MessageDisposition::Ack);
 }
+
+#[tokio::test]
+async fn processor_preserves_header_correlation_id_over_payload_fallback() {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Registry;
+
+    crate::observability::tests::init_test_tracing();
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let subscriber = Registry::default()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("consumer-corr-test")))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+
+    let sync = IdentitySyncService::new(Arc::new(InMemoryUnitOfWork::default()));
+    let dlq = RecordingDlq::default();
+    let cfg = test_cfg();
+    let payload = sample_identity_created_bytes(); // payload metadata.correlation_id = "corr-dlq"
+
+    let disp = process_identity_message(
+        IncomingMessage {
+            subject: "forge.identity.v1.created",
+            payload: &payload,
+            original_msg_id: Some("msg-header-42".to_string()),
+            correlation_id: Some("header-corr-99".to_string()),
+            traceparent: None,
+            tracestate: None,
+            delivery_count: 1,
+        },
+        &cfg,
+        &sync,
+        &dlq,
+    )
+    .with_subscriber(subscriber)
+    .await;
+
+    assert_eq!(disp, MessageDisposition::Ack);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 1);
+    let attrs = &spans[0].attributes;
+    let corr_values: Vec<String> = attrs
+        .iter()
+        .filter(|kv| kv.key.as_str() == "forge.correlation_id")
+        .map(|kv| kv.value.as_str().into_owned())
+        .collect();
+    assert_eq!(
+        corr_values,
+        vec!["header-corr-99".to_string()],
+        "non-empty NATS correlation_id header must not be overwritten by payload fallback"
+    );
+    let msg_id_values: Vec<String> = attrs
+        .iter()
+        .filter(|kv| kv.key.as_str() == "messaging.message.id")
+        .map(|kv| kv.value.as_str().into_owned())
+        .collect();
+    assert_eq!(
+        msg_id_values,
+        vec!["msg-header-42".to_string()],
+        "non-empty NATS message id header must not be overwritten by payload fallback"
+    );
+
+    let _ = provider.shutdown();
+}

@@ -1,6 +1,8 @@
 # Rust / Cargo
 /target/
 /coverage/
+mutants/
+mutants.out/
 **/*.rs.bk
 
 # Local environment overrides

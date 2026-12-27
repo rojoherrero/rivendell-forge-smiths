@@ -306,4 +306,25 @@ fn validation_bounds_and_fail_fast_rules() {
             "case {name}: expected {want_err:?}, got {err:#}"
         );
     }
+
+    // Boundary: outbox.base_backoff == outbox.max_backoff is valid (must not exceed).
+    let equal_backoff_files = HashMap::from([
+        ("/etc/forge/default.yaml", default_yaml),
+        (
+            "/etc/forge/overlay.yaml",
+            "outbox:\n  base_backoff: 5s\n  max_backoff: 5s\n".to_string(),
+        ),
+    ]);
+    let equal_backoff_env = HashMap::from([
+        ("CONFIG_FILE", "/etc/forge/overlay.yaml"),
+        ("DATABASE_PASSWORD", "s"),
+    ]);
+    let cfg = with_mem_options(
+        &["/etc/forge/default.yaml"],
+        equal_backoff_env,
+        equal_backoff_files,
+        Config::load_with_options,
+    )
+    .expect("base_backoff == max_backoff should be accepted");
+    assert_eq!(cfg.outbox.base_backoff, cfg.outbox.max_backoff);
 }

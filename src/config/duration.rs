@@ -15,27 +15,24 @@ pub fn parse_duration(raw: &str) -> Result<Duration, String> {
         return Err(format!("duration must not be negative: {raw:?}"));
     }
 
-    let bytes = trimmed.as_bytes();
-    let mut idx = 0;
+    let mut rest = trimmed;
     let mut total_ms: u128 = 0;
 
-    while idx < bytes.len() {
-        let num_start = idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        if idx == num_start {
+    while !rest.is_empty() {
+        let num_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if num_len == 0 {
             return Err(format!("invalid duration {raw:?}: expected digits"));
         }
-        let value: u128 = trimmed[num_start..idx]
+        let (num_str, after_num) = rest.split_at(num_len);
+        let value: u128 = num_str
             .parse()
             .map_err(|_| format!("invalid duration {raw:?}: number out of range"))?;
 
-        let unit_start = idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
-            idx += 1;
-        }
-        let unit = &trimmed[unit_start..idx];
+        let unit_len = after_num
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        let (unit, next) = after_num.split_at(unit_len);
         let multiplier_ms: u128 = match unit {
             "ms" => 1,
             "s" => 1_000,
@@ -54,6 +51,7 @@ pub fn parse_duration(raw: &str) -> Result<Duration, String> {
         total_ms = total_ms
             .checked_add(part_ms)
             .ok_or_else(|| format!("invalid duration {raw:?}: overflow"))?;
+        rest = next;
     }
 
     let total_ms_u64 =

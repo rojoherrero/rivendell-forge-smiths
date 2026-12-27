@@ -1,0 +1,45 @@
+# cargo-mutants configuration for rivendell-forge-smiths (cargo-mutants 27.1.0)
+# Scoped to high-leverage domain, application, JWKS/HTTP auth, NATS consumer
+# processing, and configuration parsing/validation modules.
+
+output = "mutants"
+
+# All examined files belong to the library crate and are exercised by unit tests.
+additional_cargo_args = ["--lib"]
+
+examine_globs = [
+    "src/domain/model.rs",
+    "src/domain/events.rs",
+    "src/domain/errors.rs",
+    "src/app/smith_service/mod.rs",
+    "src/app/identity_sync/mod.rs",
+    "src/adapter/jwks/mod.rs",
+    "src/adapter/jwks/cache.rs",
+    "src/adapter/http/auth.rs",
+    "src/adapter/nats/consumer/processor.rs",
+    "src/config/validate.rs",
+    "src/config/duration.rs",
+]
+
+exclude_globs = [
+    "**/tests.rs",
+    "**/tests/**",
+    "**/test_fakes.rs",
+    "src/main.rs",
+    "src/gen/**",
+    "src/logging.rs",
+    "src/observability/**",
+    "src/adapter/postgres/**",
+    "src/adapter/nats/publisher.rs",
+    "src/adapter/nats/dlq.rs",
+    "src/adapter/nats/codec.rs",
+    "src/adapter/nats/consumer/jetstream.rs",
+    "src/adapter/http/router.rs",
+    "src/adapter/http/handlers.rs",
+    "src/adapter/http/dto.rs",
+    "src/adapter/http/error.rs",
+    "src/adapter/http/tracing_mw.rs",
+]
+
+# Keep regex exclusions minimal and documented (only genuine equivalent/formatting mutants).
+exclude_re = []

@@ -128,3 +128,30 @@ Chronological record of completed slices, refactors, verification results, and m
 - **Unit tests:** **81/81** passing (`80 lib + 1 bin`, +12 new unit tests).
 - **Max non-test, non-generated file LOC:** **325 LOC** (`src/adapter/nats/consumer/mod.rs`, ≤ 350 LOC); hexagonal boundary check clean; zero OpenSSL / `libpq` / `aws-lc`.
 - **Coverage, Integration & OCI Build:** `make coverage` **87.1%** pure prod lines (up from 81.0%, exceeding the ≥ 85% platform floor); `make test-integration` **2/2** passed in `0.60s` against ephemeral `infra/compose.test.yml`; `make build-image` **9.85 MB** `distroless/static-debian12:nonroot` OCI image verified.
+
+---
+
+## 2026-12-27 — Slice 11 Wave 1: Mutation Testing (`cargo-mutants`) & Test Suite Hardening
+
+### Summary of Changes
+- **Mutation Testing Configuration (`.cargo/mutants.toml`):** Added `cargo-mutants 27.1.0` configuration scoped via `examine_globs` to 11 high-leverage domain, application, JWKS/JWT auth, NATS consumer processing, and config validation/parsing modules (`src/domain/{model,events,errors}.rs`, `src/app/{smith_service,identity_sync}/mod.rs`, `src/adapter/jwks/{mod,cache}.rs`, `src/adapter/http/auth.rs`, `src/adapter/nats/consumer/processor.rs`, `src/config/{validate,duration}.rs`), running unit tests via `additional_cargo_args = ["--lib"]` with zero `exclude_re` suppressions.
+- **Quality Gates & Hygiene (`Makefile`, `.gitignore`, `.containerignore`, `README.md`):**
+  - Added `make mutants` (enforcing ≥ 85% minimum score via `../rivendell-forge-docs/scripts/update-mutation-badge.sh`, failing immediately on timeouts/build errors, and updating the README mutation badge) and `make mutants-diff` (fast diff-scoped mutation check against `DIFF_BASE ?= HEAD`).
+  - Added `mutants/` and `mutants.out/` to `.gitignore` and `.containerignore`.
+  - Added `![Mutation]` shields.io badge beside `![Coverage]` and documented `make mutants` / `make mutants-diff` in `README.md`.
+- **Timeout Elimination & Weak-Assertion Hardening:**
+  - `src/config/duration.rs` (79 LOC): Replaced manual `idx += 1` `while` loops in `parse_duration` with idiomatic slice scanning (`take_while(...).count()` + `split_at`), eliminating both baseline infinite-loop (`+=` → `*=`) timeout mutants.
+  - `src/adapter/jwks/tests.rs`: Closed a real security test gap in `live_jwks_filters_entries_and_handles_http_and_json_errors` by adding a wrong-curve (`X25519`) entry and explicitly asserting that filtered `kid`s (`rsa-1`, `wrong-crv`, `wrong-alg`, `bad-x`) are rejected (`401 Unauthorized`); added deterministic `Notify`-barrier concurrency test `fresh_cached_key_does_not_block_on_in_flight_unknown_kid_refresh` verifying the lock-free fast path in `JwksKeyStore::get_key` does not stall behind an in-flight unknown-`kid` refresh.
+  - `src/config/tests/validate.rs`: Added exact-boundary validation test verifying `outbox.base_backoff == outbox.max_backoff` (`5s == 5s`) is accepted.
+  - `src/adapter/nats/consumer/tests.rs`: Added `processor_preserves_header_correlation_id_over_payload_fallback` asserting exact OTel span attribute lists so non-empty NATS `X-Correlation-Id` / `Nats-Msg-Id` headers are never overwritten or duplicated by Protobuf payload fallbacks.
+
+### Metrics & Verification
+- **Mutation Testing (`make mutants`):**
+  - Baseline: `196 caught`, `4 missed`, `2 timeout`, `42 unviable` (**97.0%**, failed gate due to 2 timeouts).
+  - Final: **`188 caught`, `0 missed`, `0 timeout`, `42 unviable` — `100.0%`** (exit `0`, zero `exclude_re`, `README.md` badge updated to `100.0% brightgreen`).
+- **Diff Mutation Smoke Test (`make mutants-diff`):** `3 caught`, `0 missed`, `0 timeout` (exit `0` in 27s).
+- **Formatting, Lint, Unit Tests & Coverage:**
+  - `make fmt` clean; `make lint` (`clippy --all-targets -- -D warnings`) clean (0 warnings).
+  - `make test`: **83/83** unit tests passing (`82 lib + 1 bin`, +2 new unit tests).
+  - `make coverage`: **87.08%** (`87.1%` badge) pure production line coverage (`3306` lines, `427` missed).
+  - Modified production file LOC: `src/config/duration.rs` = **79 LOC** (≤ 350 LOC).
