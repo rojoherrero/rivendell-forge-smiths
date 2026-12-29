@@ -44,8 +44,18 @@ flowchart LR
    cd ../rivendell-forge-docs/infra
    ./up.sh --reset
    ```
-   *(Or run natively on `:8082` with defaults from `config/default.yaml` and a DB password per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0011-config-and-secrets-vault.md): `DATABASE_PASSWORD=<smiths_db_password> cargo run`.)*
 2. Run manual end-to-end tests using the native **Bruno** collection in `../rivendell-forge-docs/bruno/smiths-v1/` (see the full [Bruno guide](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/bruno/README.md)).
+
+### Run Natively Against Shared Dependencies
+
+To iterate on `smiths` on the host without rebuilding container images, start only the shared infrastructure dependencies (`--deps-only`) and run the service locally on `:8082`:
+
+```bash
+../rivendell-forge-docs/infra/up.sh --deps-only
+make run-local
+```
+
+`make run-local` uses the local defaults from `config/default.yaml` (`localhost:5432` Postgres, `nats://localhost:4222`, and `http://localhost:8081/.well-known/jwks.json`) and passes `DATABASE_PASSWORD` via `LOCAL_DATABASE_PASSWORD` (default `smiths_dev_pass`, overrideable per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0011-config-and-secrets-vault.md)).
 
 ## Quality Gates & Commands
 
@@ -59,4 +69,5 @@ make mutants           # Mutation testing via cargo-mutants (≥ 85% gate + READ
 make mutants-diff      # Fast diff-scoped mutation testing against DIFF_BASE (default: HEAD)
 make test-integration  # End-to-end Postgres + NATS tests (requires Compose infra)
 make build-image       # Build slim static musl + distroless OCI container
+make run-local         # Run natively on :8082 against --deps-only infra
 ```
