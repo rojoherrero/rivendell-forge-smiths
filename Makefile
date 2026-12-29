@@ -7,8 +7,9 @@ COVERAGE_IGNORE := (src/gen/|tests/|/tests\.rs$$|test_fakes\.rs$$)
 TEST_INFRA := ../rivendell-forge-docs/infra/run-with-test-infra.sh
 TEST_DATABASE_URL ?= postgres://smiths_user:smiths_dev_pass@127.0.0.1:5433/rivendell_forge?sslmode=disable
 TEST_NATS_URL ?= nats://127.0.0.1:4223
+LOCAL_DATABASE_PASSWORD ?= smiths_dev_pass
 
-.PHONY: gen-proto fmt lint test coverage mutants mutants-diff test-integration build-image
+.PHONY: gen-proto fmt lint test coverage mutants mutants-diff test-integration build-image run-local
 
 gen-proto:
 	podman run --rm --network=host \
@@ -72,3 +73,6 @@ test-integration:
 
 build-image:
 	podman build --network=host -t rivendell-forge-smiths:local -f Containerfile .
+
+run-local:
+	DATABASE_PASSWORD="$(LOCAL_DATABASE_PASSWORD)" cargo run

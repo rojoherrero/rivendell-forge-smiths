@@ -4,6 +4,19 @@ Reverse-chronological record of completed slices, refactors, verification result
 
 ---
 
+## 2026-12-29 — Slice 21 Wave 4: Local Host Run Target (`make run-local`) & Dev-Loop Docs
+
+### Summary of Changes
+- **Local Run Target (`Makefile`):** Added `LOCAL_DATABASE_PASSWORD ?= smiths_dev_pass` and phony target `run-local` executing `DATABASE_PASSWORD="$(LOCAL_DATABASE_PASSWORD)" cargo run` against local `config/default.yaml` defaults (`localhost:5432` Postgres, `nats://localhost:4222`, and `http://localhost:8081/.well-known/jwks.json`).
+- **Local Dev-Loop Documentation (`README.md`):** Added a **Run Natively Against Shared Dependencies** guide under **Quick Start (Local)** covering `../rivendell-forge-docs/infra/up.sh --deps-only` + `make run-local`, and added `make run-local` to **Quality Gates & Commands**.
+
+### Metrics & Verification
+- `make -n run-local`: verified expanded command `DATABASE_PASSWORD="smiths_dev_pass" cargo run`.
+- `make fmt` (`cargo fmt --check`) & `make lint` (`cargo clippy --all-targets -- -D warnings`): clean (0 diffs, 0 warnings).
+- `make test`: **83/83** unit tests passing (`82 lib + 1 bin`, `2` integration tests ignored).
+
+---
+
 ## 2026-12-27 — Slice 11 Wave 1: Mutation Testing (`cargo-mutants`) & Test Suite Hardening
 
 ### Summary of Changes
